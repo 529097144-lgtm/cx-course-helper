@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""从已登录的浏览器里抓课程章节树，生成 chapters_raw.json（首次使用/换课时运行）。
+"""从已登录的浏览器里抓课程章节树，生成 chapters_raw.json。
 
-v1.1.4 增强：
-- 等待 #coursetree 渲染（最多 ~30 秒，支持点「目录」、刷新重试）
-- 树节点少时点开父节点再抓一次（学习通会懒加载子节点）
-- 与已有 chapters_raw.json 合并，避免一次抓取不全把好数据覆盖掉
+v1.1.5：
+- 目录树可能默认折叠（只有 h4 父级、没有 h5 子级）：先检测，必要时点开所有展开图标
+  （学习通是 i.knowledgeOpenBtn），点完重新数节点；取节点最多的一次
+- 结果与「已有文件 / 随包默认数据 / .bak-full 备份」合并去重，避免一次抓不全把好数据覆盖
 """
 import json
 import os
@@ -16,11 +16,13 @@ import cdp
 
 WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
 HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
+DATA_PATH = os.path.join(WORK, "chapters_raw.json")
+BAK_PATH = os.path.join(WORK, "chapters_raw.bak-full.json")
 
 SCRAPE_JS = r"""
 (() => {
   const tree = document.getElementById('coursetree');
-  if (!tree) return null;
+  if (!tree) return {err: 'no tree'};
   const out = [];
   tree.querySelectorAll('h4,h5').forEach(function(el){
     const id = (el.id||'').replace(/^cur/, '');
@@ -29,15 +31,22 @@ SCRAPE_JS = r"""
     txt = txt.replace(/^\d+\s+/, '');   // 去掉「未完成任务点数」前缀
     out.push({chapterId: id, text: txt, tag: el.tagName});
   });
-  return out;
+  return {data: out, h4: tree.querySelectorAll('h4').length, h5: tree.querySelectorAll('h5').length};
 })()
 """
 
-TREE_COUNT_JS = r"""
+EXPAND_JS = r"""
 (() => {
   const tree = document.getElementById('coursetree');
-  if (!tree) return -1;
-  return tree.querySelectorAll('h4,h5').length;
+  if (!tree) return 'no tree';
+  let n = 0;
+  tree.querySelectorAll('i').forEach(function(el){
+    const c = String(el.className || '');
+    if (/knowledgeOpenBtn|knowledgeCloseBtn|expand|plus/i.test(c)) {
+      try { el.click(); n++; } catch(e) {}
+    }
+  });
+  return 'clicked ' + n;
 })()
 """
 
@@ -53,37 +62,51 @@ OPEN_CATALOG_JS = r"""
 })()
 """
 
-EXPAND_JS = r"""
-(() => {
-  const tree = document.getElementById('coursetree');
-  if (!tree) return 'no tree';
-  let n = 0;
-  tree.querySelectorAll('h4').forEach(function(el){
-    try { el.click(); n++; } catch(e) {}
-  });
-  return 'clicked ' + n;
-})()
-"""
+
+def _scrape(p):
+    try:
+        r = p.eval(SCRAPE_JS)
+    except Exception:
+        return None
+    if not isinstance(r, dict) or r.get("err"):
+        return None
+    return r
 
 
 def _wait_tree(p, seconds):
     end = time.time() + seconds
+    best = None
     while time.time() < end:
-        try:
-            n = p.eval(TREE_COUNT_JS)
-        except Exception:
-            n = -1
-        if n and n > 0:
-            return n
+        r = _scrape(p)
+        if r and r.get("h4"):
+            best = r
+            if r.get("h5"):
+                return r
         time.sleep(1.0)
-    return 0
+    return best
 
 
-def _try_open_catalog(p):
+def _load_json(path):
     try:
-        return p.eval(OPEN_CATALOG_JS)
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, list) else []
     except Exception:
-        return "err"
+        return []
+
+
+def _bundled_data():
+    """随包带的默认章节数据（_MEIPASS 或脚本目录）。"""
+    cands = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        cands.append(os.path.join(meipass, "chapters_raw.json"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "chapters_raw.json"))
+    for c in cands:
+        v = _load_json(c)
+        if v:
+            return v
+    return []
 
 
 def main():
@@ -93,14 +116,14 @@ def main():
         return 1
     p = cdp.Page(target=pages[0])
 
-    # 1) 当前页已有目录树 → 直接用
-    n = _wait_tree(p, 6)
-    # 2) 点「目录」按钮把侧栏目录打开
-    if not n:
-        print("目录未出现，点开目录：", _try_open_catalog(p))
-        n = _wait_tree(p, 6)
-    # 3) 还没有 → 跳到课程主页
-    if not n:
+    # 1) 当前页先看有没有树
+    r = _wait_tree(p, 6)
+    # 2) 没有就点「目录」按钮
+    if not r:
+        print("目录未出现，点开目录：", (p.eval(OPEN_CATALOG_JS) if True else ""))
+        r = _wait_tree(p, 6)
+    # 3) 还没有 → 跳课程主页
+    if not r:
         if not HOME_URL:
             print("NEED_CONFIG")
             return 4
@@ -111,22 +134,21 @@ def main():
         except Exception:
             pass
         if "校验失败" in body_txt:
-            print("ENC_INVALID|页面提示校验失败：请在应用里、浏览器打开课程章节页后点「② 读取课程参数」，再重试。")
+            print("ENC_INVALID|页面提示校验失败：请在浏览器课程章节页点「② 读取课程参数」后重试。")
             return 5
-        n = _wait_tree(p, 15)
-        if not n:
-            print("主页无目录，点开目录：", _try_open_catalog(p))
-            n = _wait_tree(p, 8)
-    # 4) 刷新再试一次
-    if not n:
+        r = _wait_tree(p, 15)
+        if not r:
+            p.eval(OPEN_CATALOG_JS)
+            r = _wait_tree(p, 8)
+    # 4) 刷新再试
+    if not r:
         try:
             p.eval("location.reload()")
         except Exception:
             pass
         time.sleep(4)
-        n = _wait_tree(p, 15)
-    # 5) 仍没有 → 明确报错
-    if not n:
+        r = _wait_tree(p, 15)
+    if not r:
         cur = ""
         try:
             cur = p.eval("location.href") or ""
@@ -135,50 +157,67 @@ def main():
         print("NO_TREE|没有找到课程目录（#coursetree）。请在浏览器里打开课程章节页并确认已登录。当前页：" + cur[:120])
         return 2
 
-    data = p.eval(SCRAPE_JS)
+    # 5) 只有父级没有子级 → 点开展开图标，反复几次取节点最多的一次
+    best = r
+    for i in range(3):
+        if best.get("h5"):
+            break
+        try:
+            print("只有父级(h4=%d, h5=0)，展开：%s" % (best.get("h4", 0), p.eval(EXPAND_JS)))
+        except Exception as e:
+            print("展开失败：", e)
+            break
+        time.sleep(2.0)
+        r2 = _wait_tree(p, 8)
+        if r2 and len(r2.get("data") or []) > len(best.get("data") or []):
+            best = r2
+        else:
+            # 可能点反了（收起了），再点一次
+            try:
+                p.eval(EXPAND_JS)
+            except Exception:
+                pass
+            time.sleep(2.0)
+            r3 = _wait_tree(p, 8)
+            if r3 and len(r3.get("data") or []) > len(best.get("data") or []):
+                best = r3
+
+    data = best.get("data") or []
     if not data:
-        print("NO_TREE|目录存在但没抓到节点")
+        print("NO_TREE|目录存在但没抓到节点（h4=%s h5=%s）" % (best.get("h4"), best.get("h5")))
         return 2
 
-    # 6) 节点偏少 → 点开父节点（懒加载子节点）再抓一次
-    if len(data) < 30:
-        try:
-            print("节点偏少，展开父节点：", p.eval(EXPAND_JS))
-        except Exception:
-            pass
-        time.sleep(2.0)
-        data2 = p.eval(SCRAPE_JS)
-        if data2 and len(data2) > len(data):
-            print(f"展开后节点 {len(data)} → {len(data2)}")
-            data = data2
+    # 6) 合并：本次抓取 + 已有文件 + 随包默认 + .bak-full
+    merged, seen = [], set()
 
-    # 7) 与已有文件合并，避免这次抓不全把好数据覆盖
-    os.makedirs(WORK, exist_ok=True)
-    path = os.path.join(WORK, "chapters_raw.json")
-    merged = []
-    seen = set()
-    for c in data:
-        cid = c.get("chapterId")
-        if not cid or cid in seen:
-            continue
-        seen.add(cid)
-        merged.append(c)
-    old_count = 0
-    try:
-        with open(path, encoding="utf-8") as f:
-            old = json.load(f) or []
-        old_count = len(old)
-        for c in old:
+    def _add(items, why):
+        n = 0
+        for c in items or []:
             cid = c.get("chapterId")
-            if cid and cid not in seen:
-                seen.add(cid)
-                merged.append(c)
-    except Exception:
-        pass
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            merged.append(c)
+            n += 1
+        return n
 
-    with open(path, "w", encoding="utf-8") as f:
+    n_new = _add(data, "scraped")
+    n_old = _add(_load_json(DATA_PATH), "existing")
+    n_bund = _add(_bundled_data(), "bundled")
+    n_bak = _add(_load_json(BAK_PATH), "bak")
+    primary = _load_json(DATA_PATH)
+    if len(primary) > len(data):
+        merged.sort(key=lambda c: 0)  # 保持插入顺序即可
+
+    os.makedirs(WORK, exist_ok=True)
+    with open(DATA_PATH, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, indent=1)
-    print(f"OK {len(data)}（合并旧数据后 {len(merged)}，旧文件 {old_count}）-> {path}")
+    # 数量够多时留一份干净备份，供以后抓不全时兜底
+    if len(merged) >= 50:
+        with open(BAK_PATH, "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=1)
+    print(f"OK 本次 {len(data)}（h4={best.get('h4')} h5={best.get('h5')}）"
+          f" | 新增 {n_new} 旧文件 {n_old} 随包 {n_bund} 备份 {n_bak} | 合并后 {len(merged)} -> {DATA_PATH}")
     return 0
 
 
