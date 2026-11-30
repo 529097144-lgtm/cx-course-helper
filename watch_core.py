@@ -191,6 +191,26 @@ def watch_videos(page, tag=""):
     for k in range(n):
         st = video_state(page, k)
         if st is None:
+            # video 元素还没渲染：点一下任务点图标并等一会儿
+            for _ in range(12):
+                try:
+                    page.eval("""
+                    (() => {
+                      const l1 = document.getElementById('iframe');
+                      const d = l1 && l1.contentDocument;
+                      const icon = d && d.querySelector('.ans-job-icon, .videoContainer');
+                      if (icon) icon.click();
+                      return 'ok';
+                    })()
+                    """)
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                st = video_state(page, k)
+                if st is not None:
+                    break
+        if st is None:
+            log(f"{tag} 视频{k+1} 元素未出现，跳过")
             continue
         r = video_play(page, k)
         log(f"{tag} 视频{k+1}/{n} 开始播放 ({r})")
@@ -295,6 +315,25 @@ def switch_tab(page, idx, tries=4):
     return False
 
 
+def click_tab_any(page):
+    """点开第一个任务点标签（内容只在点开标签后才加载）。"""
+    try:
+        r = page.eval("""
+        (() => {
+          for (let i = 1; i <= 9; i++) {
+            const el = document.getElementById('dct' + i);
+            if (!el) break;
+            el.click();
+            return 'clicked ' + i + ' ' + (el.innerText||'').trim();
+          }
+          return 'no tab';
+        })()
+        """)
+        return r
+    except Exception:
+        return "err"
+
+
 def quiz_result_text(page, timeout=90):
     """提交后等待出成绩。返回 (text, score)。"""
     end = time.time() + timeout
@@ -385,6 +424,11 @@ def handle_chapter(page, chid, title, tag=""):
     # 章节未开放：快速跳过（记到 locked 列表，稍后重试）
     st = wait_page_ready(page, timeout=20)
     if not st:
+        # 任务点内容只有在点开标签后才加载：先点第一个标签再等一次
+        log(f"{tag} 页面无内容，尝试点开任务点标签：{click_tab_any(page)}")
+        time.sleep(2.5)
+        st = wait_page_ready(page, timeout=20)
+    if not st:
         txt = ""
         try:
             txt = page.eval("(document.body.innerText||'').slice(0,80)")
@@ -396,6 +440,10 @@ def handle_chapter(page, chid, title, tag=""):
         page.eval("location.reload()")
         time.sleep(3)
         st = wait_page_ready(page, timeout=20)
+        if not st:
+            log(f"{tag} 重载后仍无内容，再点标签：{click_tab_any(page)}")
+            time.sleep(2.5)
+            st = wait_page_ready(page, timeout=20)
     if not st:
         # 页面本身可能已经加载，只是 #iframe 里没内容：用任务点 tab 判断是不是父章节（目录页）
         txt = ""
@@ -531,7 +579,9 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         elect = [c for c in elective if c["chapterId"] not in done and c["chapterId"] not in empty]
         # 「只刷选修」时按需求只取前 10 章；「全部」时不截断
         todo += elect[:10] if args.phase == "elective" else elect
-    log(f"待处理章节 {len(todo)} 个")
+    if start_index > 0:
+        todo = todo[start_index:]
+    log(f"待处理章节 {len(todo)} 个（跳过前 {start_index} 个）")
     if not todo:
         log("没有需要处理的章节（可能已全部完成或章节数据不对）")
         return
