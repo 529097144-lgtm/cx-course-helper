@@ -26,6 +26,24 @@ import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 
+APP_VERSION = "1.1.0"
+
+
+def _load_version():
+    for path in (os.path.join(getattr(sys, "_MEIPASS", ""), "VERSION"),
+                 os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)), "VERSION")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                v = f.read().strip()
+            if v:
+                return v
+        except Exception:
+            pass
+    return APP_VERSION
+
+
+APP_VERSION = _load_version()
+
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
@@ -312,7 +330,7 @@ class App:
     # ---- UI
     def _build(self):
         root = self.root
-        root.title("学习通刷课助手 v1.0")
+        root.title("学习通刷课助手 v" + APP_VERSION)
         root.geometry("940x680")
         try:
             root.iconbitmap(default="")
@@ -432,7 +450,7 @@ class App:
         self.full_log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         # 状态栏
-        self.status = tk.StringVar(value="就绪")
+        self.status = tk.StringVar(value="v" + APP_VERSION + " 就绪")
         ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x", side="bottom")
 
     # ---- helpers
