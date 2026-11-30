@@ -22,6 +22,18 @@ def main():
         return 1
     p = cdp.Page(target=pages[0])
     p.navigate(HOME_URL, wait=8)
+    body_txt = ""
+    try:
+        body_txt = (p.eval("(document.body.innerText||'').slice(0,300)") or "")
+    except Exception:
+        pass
+    if "校验失败" in body_txt:
+        try:
+            cur = p.eval("location.href") or ""
+        except Exception:
+            cur = ""
+        print("ENC_INVALID|页面提示校验失败：请在应用里、浏览器打开课程章节页后点「④ 读取课程参数」，再重试。当前页：" + cur[:120])
+        return 5
     data = p.eval(r"""
     (() => {
       const tree = document.getElementById('coursetree');

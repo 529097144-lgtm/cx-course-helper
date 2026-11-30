@@ -556,8 +556,14 @@ class App:
         self.vars["cpi"].set(qs.get("cpi", ""))
         if qs.get("chapterId"):
             self.vars["checkChapterId"].set(qs.get("chapterId"))
-        home = (f"https://{host}/mycourse/studentcourse?courseId={qs.get('courseId','')}"
-                f"&cpi={qs.get('cpi','')}&clazzid={qs.get('clazzid','')}&enc={qs.get('enc','')}")
+        # 抓章节只需要一个「能打开且带有效 enc 的页面」：
+        # 如果当前就是章节页(studentstudy)，直接用它当课程主页 URL，最稳
+        if qs.get("chapterId") and "studentstudy" in url:
+            home = url
+        else:
+            scheme = "https"
+            home = (f"{scheme}://{host}/mycourse/studentcourse?courseId={qs.get('courseId','')}"
+                    f"&cpi={qs.get('cpi','')}&clazzid={qs.get('clazzid','')}&enc={qs.get('enc','')}")
         self.vars["courseHomeUrl"].set(home)
         self.cfg = self._cfg_from_ui()
         save_config(self.cfg)
