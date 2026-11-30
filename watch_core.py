@@ -556,7 +556,12 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         seen.add(c["chapterId"])
         chs.append(c)
     for c in chs:
-        t = c["text"]
+        # 学习通左侧树里的节点文字带「未完成任务点数」前缀，如 "2 1.5.4 初起火灾扑救的原则"
+        # 不清掉会把 "2" 当成章节编号，导致分类错误、起始章节也匹配不到
+        raw_text = str(c.get("text") or "")
+        t = re.sub(r"^\s*\d+\s+", "", raw_text).strip()
+        if t:
+            c["text"] = t
         m = re.search(r"(\d+(?:\.\d+)*)", t)
         c["no"] = m.group(1) if m else ""
         parts = c["no"].split(".") if c["no"] else []
@@ -583,8 +588,9 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         todo += elect[:10] if args.phase == "elective" else elect
     if start_text:
         idx = None
+        st_clean = re.sub(r"^\s*\d+\s+", "", str(start_text)).strip()
         for i, c in enumerate(todo):
-            if str(c.get("text") or "").startswith(start_text):
+            if str(c.get("text") or "").startswith(st_clean):
                 idx = i
                 break
         if idx is not None:
