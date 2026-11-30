@@ -243,8 +243,12 @@ def _adjust(page, questions, marks):
     for m in marks or []:
         if not m.get("ok"):
             wrong.add(m.get("idx"))
-    changed = 0
+    # 填空/简答题单独处理：换 LLM 答案重填
+    fill_wrong = [q for q in questions if q.get("kind") == "fill" and q.get("idx") in wrong]
+    changed = _retry_fill(page, fill_wrong, log=None)
     for q in questions:
+        if q.get("kind") == "fill":
+            continue
         idx = q.get("idx")
         if marks and idx not in wrong:
             continue  # 标记说这题对了，不动
@@ -256,6 +260,49 @@ def _adjust(page, questions, marks):
             continue
         want = _next_combo(q)
         changed += _apply_combo(page, q, want)
+    return changed
+
+
+def _retry_fill(page, wrong_questions, log=None):
+    """填空/简答题被判错后，让 LLM 换一个答案重填。返回改动数。"""
+    import llm
+    if not wrong_questions:
+        return 0
+    base_prompt = getattr(quiz_web, "LAST_PROMPT", None) or ""
+    if not base_prompt:
+        # 本进程还没走过 solve_quiz（比如续做/重试）：现场 OCR 一遍重建提示词
+        try:
+            questions_now = quiz_web.get_questions(page)
+            _path, lines = quiz_web.ocr_quiz(page, tag="refill")
+            base_prompt = quiz_web.build_quiz_prompt(questions_now, lines)
+        except Exception:
+            return 0
+    hint = "\n\n注意：以下题目上次的答案被判错了，请换一个答案重新作答（只输出 JSON 数组）：\n"
+    for q in wrong_questions:
+        prev = [f.get("value") or "" for f in (q.get("fills") or [])]
+        hint += f"第{q['idx']+1}题 上次答案：{prev}\n"
+    try:
+        answers = llm.answer_quiz(base_prompt + hint)
+    except Exception as e:
+        if log:
+            log(f"填空重答失败：{e}")
+        return 0
+    changed = 0
+    for a in answers or []:
+        try:
+            idx = int(a.get("no")) - 1
+        except Exception:
+            continue
+        q = next((x for x in wrong_questions if x["idx"] == idx), None)
+        if not q:
+            continue
+        ans = [str(x).strip() for x in (a.get("ans") or []) if str(x).strip()]
+        for j, text in enumerate(ans[:len(q.get("fills") or [])]):
+            try:
+                quiz_web.set_fill_value(page, q["idx"], j, text)
+                changed += 1
+            except Exception:
+                pass
     return changed
 
 

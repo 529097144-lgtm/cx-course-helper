@@ -14,6 +14,7 @@ import time
 import cdp
 import llm
 
+LAST_PROMPT = None
 OCR_PS1 = os.environ.get("DSH_CX_OCR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr.ps1")
 WORK = os.path.dirname(os.path.abspath(__file__))
 SHOTS = os.path.join(WORK, "shots")
@@ -79,8 +80,13 @@ def get_questions(page):
   return qs.map(function(q, i) {
     const stemEl = q.querySelector('.Zy_TItle .font-cxsecret') || q.querySelector('.Zy_TItle');
     const lis = Array.from(q.querySelectorAll('li'));
+    const fills = Array.from(q.querySelectorAll('textarea, input[type=text]')).map(function(el, j) {
+      return {j: j, tag: el.tagName, value: (el.value || '')};
+    });
     return {
       idx: i,
+      kind: fills.length ? 'fill' : (lis.length ? 'choice' : 'unknown'),
+      fills: fills,
       stem: stemEl ? stemEl.innerText.trim() : '',
       opts: lis.map(function(li, j) {
         const inp = li.querySelector('input');
@@ -99,6 +105,38 @@ def get_questions(page):
     };
   });
 """
+    return page.eval(js(body))
+
+
+def _fill_inputs_js(qvar="q"):
+    return f"""
+      Array.from(%s.querySelectorAll('textarea, input[type=text]')).map(function(el, j) {{
+        return {{j: j, tag: el.tagName, value: (el.value || '')}};
+      }})
+    """ % qvar
+
+
+def set_fill_value(page, qidx, input_idx, text):
+    """把第 qidx 题的填空/简答输入框（第 input_idx 个）填上 text。"""
+    body = """
+      const qs = Array.from(DOC.querySelectorAll('.TiMu'));
+      const q = qs[%d];
+      if (!q) return 'no question';
+      const fills = Array.from(q.querySelectorAll('textarea, input[type=text]'));
+      const el = fills[%d];
+      if (!el) return 'no input';
+      el.focus();
+      try {
+        const setter = Object.getOwnPropertyDescriptor(el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set;
+        setter.call(el, %s);
+      } catch (e) {
+        el.value = %s;
+      }
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      el.dispatchEvent(new Event('change', {bubbles: true}));
+      el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
+      return {ok: true, len: (el.value || '').length};
+    """ % (qidx, input_idx, repr(text), repr(text))
     return page.eval(js(body))
 
 
@@ -181,6 +219,10 @@ def build_quiz_prompt(questions, ocr_lines):
     parts.append("题目与选项（选项文字来自网页，可靠）：")
     for q in questions:
         parts.append(f"\n第{q['idx']+1}题 题干(网页文字是加密字体乱码，请以上面的 OCR 原文为准)：{q['stem']}")
+        if q.get("kind") == "fill":
+            n = len(q.get("fills") or [])
+            parts.append(f"  （填空/简答题：共 {n} 个空，按空顺序给答案，每空一个字符串，如 [\"答案1\", \"答案2\"]；简答写要点即可）")
+            continue
         for o in q["opts"]:
             parts.append(f"  {o['label']} {o['text']}")
         if all(o["type"] == "radio" and o["label"] in ("对", "错") for o in q["opts"]):
@@ -292,8 +334,19 @@ def solve_quiz(page, tag="quiz"):
     for a in answers:
         ans_map[int(a["no"])] = [str(x).strip() for x in a["ans"]]
     clicked = []
+    global LAST_PROMPT
+    LAST_PROMPT = prompt
     for q in questions:
         target = ans_map.get(q["idx"] + 1, [])
+        if q.get("kind") == "fill":
+            answers = [str(x).strip() for x in target if str(x).strip()]
+            for j, ans in enumerate(answers[:len(q.get("fills") or [])]):
+                try:
+                    r = set_fill_value(page, q["idx"], j, ans)
+                    clicked.append((q["idx"] + 1, f"fill{j+1}", r))
+                except Exception as e:
+                    clicked.append((q["idx"] + 1, f"fill{j+1}", str(e)))
+            continue
         for t in target:
             t = t.strip().upper()
             for o in q["opts"]:
@@ -333,7 +386,12 @@ def solve_quiz(page, tag="quiz"):
                     time.sleep(0.3)
         time.sleep(0.6)
     after = get_questions(page)
-    missing = [q["idx"] + 1 for q in after if not any(o["checked"] for o in q["opts"])]
+    def _q_answered(q):
+        if q.get("kind") == "fill":
+            return any((f.get("value") or "").strip() for f in (q.get("fills") or []))
+        return any(o["checked"] for o in q["opts"])
+
+    missing = [q["idx"] + 1 for q in after if not _q_answered(q)]
     return True, {"shot": shot_path, "answers": answers, "clicked": clicked, "missing": missing,
                   "questions": after}
 

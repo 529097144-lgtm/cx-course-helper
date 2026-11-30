@@ -43,6 +43,7 @@ DEFAULTS = {
     "cpi": "",
     "checkChapterId": "",
     "courseHomeUrl": "",
+                      "&cpi=598302952&clazzid=158221760&enc=f24762be5aebe6c69264cf44737f0ab2"),
     "loginUrl": "https://passport2.chaoxing.com/login",
     "llmBase": "https://api.deepseek.com/v1",
     "llmModel": "deepseek-chat",
@@ -233,8 +234,11 @@ def child_mode():
         if mode == "--run-watch":
             phase = args[1] if len(args) > 1 else "required"
             hours = float(args[2]) if len(args) > 2 else 20.0
+            start_text = ""
+            if len(args) > 4 and args[3] == "--start-text":
+                start_text = args[4]
             import watch_core
-            watch_core.run(phase=phase, max_hours=hours)
+            watch_core.run(phase=phase, max_hours=hours, start_text=start_text)
             return True
         if mode == "--check-login":
             import check_login_state
@@ -279,6 +283,24 @@ class App:
         except Exception:
             pass
 
+    def refresh_chapters(self):
+        """把工作目录里的章节列表填进「起始章节」下拉。"""
+        wd = self.vars["workdir"].get().strip() if hasattr(self, "vars") else self.cfg.get("workdir", "")
+        path = os.path.join(wd or self.cfg.get("workdir", ""), "chapters_raw.json")
+        items = ["从第一个未完成章节开始"]
+        try:
+            with open(path, encoding="utf-8") as f:
+                chs = json.load(f) or []
+            done = set(read_state(wd).get("required_done") or []) | set(read_state(wd).get("elective_done") or [])
+            for c in chs:
+                if c.get("chapterId") and c["chapterId"] not in done:
+                    items.append(str(c.get("text") or "")[:40])
+        except Exception:
+            pass
+        if hasattr(self, "start_choice"):
+            self.start_choice.configure(values=items)
+            self.status.set(f"章节列表已刷新（{len(items)-1} 个未完成）")
+
     # ---- UI
     def _build(self):
         root = self.root
@@ -310,6 +332,14 @@ class App:
         self.btn_start.pack(side="left", padx=4)
         self.btn_stop = ttk.Button(bar, text="■ 停止", command=self.on_stop, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
+
+        bar2 = ttk.Frame(t1)
+        bar2.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Label(bar2, text="起始章节：").pack(side="left")
+        self.start_choice = ttk.Combobox(bar2, values=["从第一个未完成章节开始"], state="readonly", width=42)
+        self.start_choice.set("从第一个未完成章节开始")
+        self.start_choice.pack(side="left", padx=(0, 8))
+        ttk.Button(bar2, text="刷新章节列表", command=self.refresh_chapters).pack(side="left")
 
         stat = ttk.LabelFrame(t1, text="运行状态")
         stat.pack(fill="x", padx=8, pady=(0, 8))
@@ -530,8 +560,18 @@ class App:
             open(os.path.join(wd, "run.log"), "w", encoding="utf-8").close()
         except Exception:
             pass
+        start_text = ""
         try:
-            self.proc = subprocess.Popen(self_base_cmd() + ["--run-watch", phase, str(hours)],
+            sel = self.start_choice.get().strip()
+        except Exception:
+            sel = ""
+        if sel and not sel.startswith("从第一个"):
+            start_text = sel
+        try:
+            cmd = self_base_cmd() + ["--run-watch", phase, str(hours)]
+            if start_text:
+                cmd += ["--start-text", start_text]
+            self.proc = subprocess.Popen(cmd,
                                          env=env, cwd=wd,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:

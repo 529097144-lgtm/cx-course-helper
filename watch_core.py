@@ -472,6 +472,8 @@ def handle_chapter(page, chid, title, tag=""):
     log(f"{tag} 章节 {title} 任务点标签: {[t['text'] for t in tabs]}")
     if not tabs:
         return "empty", "no tabs"
+    if all(not str(t.get("text") or "").strip() for t in tabs):
+        return "empty", "标签为空（目录页/父章节）"
     total_dur = 0.0
     results = []
     problems = []
@@ -534,7 +536,7 @@ def handle_chapter(page, chid, title, tag=""):
     return "done", info
 
 
-def run(phase="required", max_hours=20, start_index=0, log_fn=None):
+def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text=""):
     global LOG_FN
     LOG_FN = log_fn
     args = argparse.Namespace(phase=phase, max_hours=max_hours, start_index=start_index, slow=True)
@@ -579,9 +581,21 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         elect = [c for c in elective if c["chapterId"] not in done and c["chapterId"] not in empty]
         # 「只刷选修」时按需求只取前 10 章；「全部」时不截断
         todo += elect[:10] if args.phase == "elective" else elect
-    if start_index > 0:
+    if start_text:
+        idx = None
+        for i, c in enumerate(todo):
+            if str(c.get("text") or "").startswith(start_text):
+                idx = i
+                break
+        if idx is not None:
+            todo = todo[idx:]
+            log(f"从「{start_text}」开始，跳过前 {idx} 个章节")
+        else:
+            log(f"没找到起始章节「{start_text}」，从头开始")
+    elif start_index > 0:
         todo = todo[start_index:]
-    log(f"待处理章节 {len(todo)} 个（跳过前 {start_index} 个）")
+        log(f"跳过前 {start_index} 个章节")
+    log(f"待处理章节 {len(todo)} 个")
     if not todo:
         log("没有需要处理的章节（可能已全部完成或章节数据不对）")
         return
@@ -670,6 +684,7 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         log(f"{tag} 等待 {gap}s 再进入下一节")
         time.sleep(gap)
     # 一轮结束：按课程顺序等待下一个未完成章节开放（每 3 分钟探测一次）
+    fail_count = {}
     while time.time() - start < args.max_hours * 3600:
         if should_stop():
             log("收到停止指令，退出等待循环")
@@ -680,7 +695,15 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         pending = [c for c in todo if c["chapterId"] not in done_ids and c["chapterId"] not in empty_ids]
         if not pending:
             break
-        c = pending[0]
+        # 轮转：优先试没连续失败过的章节，避免死磕一个不加载的章节
+        c = None
+        for cand in pending:
+            if fail_count.get(cand["chapterId"], 0) < 2:
+                c = cand
+                break
+        if c is None:
+            fail_count.clear()
+            c = pending[0]
         tag = f"[wait {c['no']}]"
         log(f"{tag} 探测：{c['text']}")
         try:
@@ -706,8 +729,9 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
             log(f"{tag} 完成（累计必修 {len(cur['required_done'])} 节）")
         else:
             _mark_pending(c, status, info)
-            log(f"{tag} {status}（未确认完成）：{str(info)[:120]}，等 2 分钟再试")
-            time.sleep(120)
+            fail_count[c["chapterId"]] = fail_count.get(c["chapterId"], 0) + 1
+            log(f"{tag} {status}（未确认完成）：{str(info)[:120]}，换下一节再试")
+            time.sleep(5)
     log("本轮结束")
 
 
@@ -716,9 +740,10 @@ def _cli_main():
     ap.add_argument("--phase", default="required", choices=["required", "elective", "both"])
     ap.add_argument("--max-hours", type=float, default=20)
     ap.add_argument("--start-index", type=int, default=0)
+    ap.add_argument("--start-text", default="")
     ap.add_argument("--slow", action="store_true")
     a = ap.parse_args()
-    run(phase=a.phase, max_hours=a.max_hours, start_index=a.start_index)
+    run(phase=a.phase, max_hours=a.max_hours, start_index=a.start_index, start_text=a.start_text)
 
 
 if __name__ == "__main__":
