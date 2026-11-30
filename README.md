@@ -14,6 +14,15 @@
 
 ---
 
+## 下载（按系统分开）
+
+| 系统 | 安装包 | 说明 |
+|---|---|---|
+| Windows | [CXHelper-1.1.8-windows.zip](https://github.com/529097144-lgtm/cx-course-helper/releases/download/v1.1.8-win/CXHelper-1.1.8-windows.zip) | 解压双击 `CXHelper.exe`，无需安装 Python |
+| macOS | [CXHelper-1.1.8-macOS.zip](https://github.com/529097144-lgtm/cx-course-helper/releases/download/v1.1.8-macos/CXHelper-1.1.8-macOS.zip) | 解压双击「启动 CXHelper.command」，需要 Python 3 |
+
+发布页：https://github.com/529097144-lgtm/cx-course-helper/releases
+
 ## 功能
 
 - 独立 Edge 浏览器（专用 profile + CDP 调试端口），手机学习通扫码登录
