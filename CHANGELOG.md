@@ -1,5 +1,10 @@
 ﻿# 更新记录
 
+## 1.1.7
+- 修复：学习通「新版章节页」（`/mycourse/studentstudy`，右侧目录但**没有 #coursetree**）导致抓章节始终 NO_TREE——
+  现在会先跳到旧版章节页（`/mooc-ans/mycourse/studentstudy`）再抓；读取课程参数时也把地址规范成旧版
+- 兜底：目录树不可用时，改为扫描页面里的 `id=cur*` / 链接中的 chapterId 抓章节
+
 ## 1.1.6
 - 修复：CDP 连接中途断开（`ConnectionAbortedError 10053`）后不再「每章都失败」——自动重连标签页并重试当前章节
 - 修复：等待循环里连接异常不再干等 2 分钟

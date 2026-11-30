@@ -16,6 +16,7 @@ import cdp
 
 WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
 HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
+CHECK_URL = os.environ.get("DSH_CX_CHECK_URL") or ""
 DATA_PATH = os.path.join(WORK, "chapters_raw.json")
 BAK_PATH = os.path.join(WORK, "chapters_raw.bak-full.json")
 
@@ -47,6 +48,37 @@ EXPAND_JS = r"""
     }
   });
   return 'clicked ' + n;
+})()
+"""
+
+FALLBACK_JS = r"""
+(() => {
+  const out = [];
+  const seen = new Set();
+  function add(id, text, tag) {
+    if (!/^\d{6,}$/.test(String(id || ""))) return;
+    if (seen.has(id)) return;
+    let t = String(text || "").replace(/\s+/g, " ").trim();
+    t = t.replace(/^\d+\s+/, "").replace(/[\u2713\u2714\u2717\u2718]/g, "").trim();
+    if (t.length < 2) return;
+    seen.add(id);
+    out.push({chapterId: String(id), text: t, tag: tag});
+  }
+  document.querySelectorAll("[id^=cur]").forEach(function(el){
+    add(String(el.id || "").replace(/^cur/, ""), el.innerText, el.tagName);
+  });
+  document.querySelectorAll("[onclick]").forEach(function(el){
+    const oc = el.getAttribute("onclick") || "";
+    const m = oc.match(/chapterId["'=:]+(\d{6,})/);
+    if (m) add(m[1], el.innerText, el.tagName);
+  });
+  document.querySelectorAll('a[href*="chapterId="]').forEach(function(a){
+    try {
+      const u = new URL(a.href, location.href);
+      add(u.searchParams.get("chapterId"), a.innerText, "A");
+    } catch (e) {}
+  });
+  return out;
 })()
 """
 
@@ -122,7 +154,19 @@ def main():
     if not r:
         print("目录未出现，点开目录：", (p.eval(OPEN_CATALOG_JS) if True else ""))
         r = _wait_tree(p, 6)
-    # 3) 还没有 → 跳课程主页
+    # 3) 还没有 → 优先跳「旧版章节页」（新版章节页没有 #coursetree）
+    if not r and CHECK_URL:
+        try:
+            print("当前页没有目录树（可能是新版章节页），改跳旧版章节页")
+            p.navigate(CHECK_URL, wait=8)
+            r = _wait_tree(p, 15)
+            if not r:
+                print("旧版页也没目录，点开目录：", p.eval(OPEN_CATALOG_JS))
+                r = _wait_tree(p, 8)
+        except Exception as e:
+            print("跳旧版章节页失败：", e)
+
+    # 3b) 还没有 → 跳课程主页
     if not r:
         if not HOME_URL:
             print("NEED_CONFIG")
@@ -184,8 +228,17 @@ def main():
 
     data = best.get("data") or []
     if not data:
-        print("NO_TREE|目录存在但没抓到节点（h4=%s h5=%s）" % (best.get("h4"), best.get("h5")))
-        return 2
+        # 兜底：直接扫页面里的章节元素/链接
+        try:
+            fb = p.eval(FALLBACK_JS) or []
+        except Exception:
+            fb = []
+        if fb:
+            print("目录树不可用，改用页面元素兜底抓取：", len(fb), "条")
+            data = fb
+        else:
+            print("NO_TREE|目录存在但没抓到节点（h4=%s h5=%s）" % (best.get("h4"), best.get("h5")))
+            return 2
 
     # 6) 合并：本次抓取 + 已有文件 + 随包默认 + .bak-full
     merged, seen = [], set()

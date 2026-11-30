@@ -16,6 +16,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -583,9 +584,15 @@ class App:
         if host:
             self.vars["moocHost"].set(host)
         # 抓章节只需要一个「能打开且带有效 enc 的页面」：
-        # 如果当前就是章节页(studentstudy)，直接用它当课程主页 URL，最稳
+        # 如果当前就是章节页(studentstudy)，直接用它；但新版章节页没有目录树，规范成旧版 /mooc-ans 地址
         if qs.get("chapterId") and "studentstudy" in url:
             home = url
+            if "/mooc-ans/" not in home:
+                home = re.sub(r"^(https?://[^/]+)/mycourse/studentstudy",
+                              r"\1/mooc-ans/mycourse/studentstudy", home)
+            if qs.get("enc"):
+                if "enc=" not in home:
+                    home += ("&" if "?" in home else "?") + "enc=" + qs["enc"]
         else:
             scheme = "https"
             home = (f"{scheme}://{host}/mycourse/studentcourse?courseId={qs.get('courseId','')}"
