@@ -540,6 +540,57 @@ def handle_chapter(page, chid, title, tag=""):
     return "done", info
 
 
+def reconnect_page(page):
+    """CDP 连接断了之后重新连上同一个标签页（找不到就随便挑一个 page）。"""
+    target = None
+    try:
+        target = page.target
+    except Exception:
+        target = None
+    try:
+        page.ws.close()
+    except Exception:
+        pass
+    # 目标还在就用原标签页
+    try:
+        pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
+    except Exception:
+        pages = []
+    if target and any(t.get("id") == target.get("id") for t in pages):
+        return cdp.Page(target=target)
+    if pages:
+        return cdp.Page(target=pages[0])
+    raise RuntimeError("重连失败：没有可用的浏览器标签页")
+
+
+def _is_conn_error(err):
+    s = repr(err)
+    return any(k in s for k in ("ConnectionAborted", "ConnectionReset", "ConnectionError",
+                               "WebSocket", "cdp id", "timeout", "TimeoutError", "socket"))
+
+
+def handle_chapter_safe(page, chid, title, tag=""):
+    """带重连重试的 handle_chapter。返回 (status, info, page)。"""
+    try:
+        status, info = handle_chapter(page, chid, title, tag=tag)
+        return status, info, page
+    except Exception as e:
+        if not _is_conn_error(e):
+            raise
+        log(f"{tag} 连接中断（{type(e).__name__}），重连后重试一次")
+        try:
+            page = reconnect_page(page)
+        except Exception as e2:
+            log(f"{tag} 重连失败：{e2!r}")
+            return "failed", f"reconnect failed: {e2!r}", page
+        try:
+            status, info = handle_chapter(page, chid, title, tag=tag)
+            return status, info, page
+        except Exception as e3:
+            log(f"{tag} 重试仍失败：{e3!r}")
+            return "failed", f"retry failed: {e3!r}", page
+
+
 def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text=""):
     global LOG_FN
     LOG_FN = log_fn
@@ -662,7 +713,7 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         tag = f"[{i+1}/{len(todo)} {c['no']}]"
         log(f"{tag} 开始：{c['text']}")
         try:
-            status, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+            status, info, page = handle_chapter_safe(page, c["chapterId"], c["text"], tag=tag)
         except Exception as e:
             log(f"{tag} 异常：{e!r}")
             with open(os.path.join(WORK, "crash.log"), "a", encoding="utf-8") as f:
@@ -717,10 +768,10 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         tag = f"[wait {c['no']}]"
         log(f"{tag} 探测：{c['text']}")
         try:
-            status, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+            status, info, page = handle_chapter_safe(page, c["chapterId"], c["text"], tag=tag)
         except Exception as e:
             log(f"{tag} 异常：{e!r}")
-            time.sleep(120)
+            time.sleep(30)
             continue
         if status == "locked":
             log(f"{tag} 未开放，3 分钟后再试")
