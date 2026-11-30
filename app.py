@@ -321,6 +321,20 @@ class App:
         try:
             with open(path, encoding="utf-8") as f:
                 chs = json.load(f) or []
+        except Exception:
+            chs = []
+        if not chs:
+            # 用随包默认数据兜底，保证列表可用
+            for cand in (os.path.join(RES_DIR, "chapters_raw.json"),
+                         os.path.join(getattr(sys, "_MEIPASS", ""), "chapters_raw.json")):
+                try:
+                    with open(cand, encoding="utf-8") as f:
+                        chs = json.load(f) or []
+                    if chs:
+                        break
+                except Exception:
+                    continue
+        try:
             done = set(read_state(wd).get("required_done") or []) | set(read_state(wd).get("elective_done") or [])
             for c in chs:
                 if c.get("chapterId") and c["chapterId"] not in done:
@@ -329,7 +343,7 @@ class App:
             pass
         if hasattr(self, "start_choice"):
             self.start_choice.configure(values=items)
-            self.status.set(f"章节列表已刷新（{len(items)-1} 个未完成）")
+            self.status.set(f"章节列表已刷新（共 {len(items)-1} 个未完成章节）")
 
     # ---- UI
     def _build(self):
@@ -620,7 +634,11 @@ class App:
                                    capture_output=True, text=True, timeout=180)
                 out = ((p.stdout or "") + (p.stderr or "")).strip()
                 self._emit(("t2", out[-1500:]))
-                self._emit(("status", "章节抓取完成" if "OK " in out else "章节抓取失败"))
+                if "OK " in out:
+                    self.root.after(200, self.refresh_chapters)
+                    self._emit(("status", "章节抓取完成，已刷新起始章节列表"))
+                else:
+                    self._emit(("status", "章节抓取失败"))
             except Exception as e:
                 self._emit(("t2", f"出错：{e}"))
         threading.Thread(target=work, daemon=True).start()

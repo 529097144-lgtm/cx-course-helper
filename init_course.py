@@ -269,8 +269,11 @@ def main():
     if len(merged) >= 50:
         with open(BAK_PATH, "w", encoding="utf-8") as f:
             json.dump(merged, f, ensure_ascii=False, indent=1)
+    note = ""
+    if len(data) < 100:
+        note = "（本次抓取偏少，已用随包/旧数据补全）"
     print(f"OK 本次 {len(data)}（h4={best.get('h4')} h5={best.get('h5')}）"
-          f" | 新增 {n_new} 旧文件 {n_old} 随包 {n_bund} 备份 {n_bak} | 合并后 {len(merged)} -> {DATA_PATH}")
+          f" | 新增 {n_new} 旧文件 {n_old} 随包 {n_bund} 备份 {n_bak} | 合并后 {len(merged)}{note} -> {DATA_PATH}")
     return 0
 
 
