@@ -1,5 +1,11 @@
 ﻿# 更新记录
 
+## 1.1.4
+- 修复：章节抓取偶尔报「NO_TREE / 抓取不全」——现在会等 #coursetree 渲染（最多 ~30 秒）、
+  自动点开「目录」、刷新重试；节点偏少时点开父节点再抓一次（学习通懒加载子节点）
+- 修复：抓取结果与已有 chapters_raw.json 合并，避免一次抓不全把好数据覆盖掉
+- 提示：抓章节前请在浏览器里打开课程章节页，点「② 读取课程参数」后再「③ 抓取章节」
+
 ## 1.1.3
 - 修复：新版 Edge 对带 Origin 的 DevTools WebSocket 返回 403（报错 `Handshake status 403 Forbidden / Rejected an incoming WebSocket connection`）——
   CDP 连接改为 `suppress_origin=True`，同时启动浏览器时加 `--remote-allow-origins=*`
