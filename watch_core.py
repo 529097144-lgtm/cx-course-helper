@@ -437,6 +437,9 @@ def handle_chapter(page, chid, title, tag=""):
         if "章节未开放" in (txt or ""):
             log(f"{tag} 章节未开放，跳过（稍后重试）")
             return "locked", "章节未开放"
+        if "校验失败" in (txt or "") or "enc" in (txt or "").lower():
+            log(f"{tag} ⚠ enc 校验失败：课程参数可能过期（换电脑/换账号后需重新读取课程参数）")
+            return "failed", "enc 校验失败，请重新读取课程参数"
         page.eval("location.reload()")
         time.sleep(3)
         st = wait_page_ready(page, timeout=20)

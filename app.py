@@ -244,6 +244,15 @@ def child_mode():
             code = check_login_state.main()
             print("RESULT_CODE", code)
             return True
+        if mode == "--read-course":
+            import cdp
+            pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
+            if not pages:
+                print("NO_PAGE")
+                return True
+            p = cdp.Page(target=pages[0])
+            print("URL|" + (p.eval("location.href") or ""))
+            return True
         if mode == "--init-course":
             import init_course
             code = init_course.main()
@@ -368,7 +377,9 @@ class App:
         self.btn_login = ttk.Button(row, text="② 检查登录", command=self.on_check_login)
         self.btn_login.pack(side="left", padx=(0, 10))
         self.btn_init = ttk.Button(row, text="③ 抓取课程章节", command=self.on_init_course)
-        self.btn_init.pack(side="left")
+        self.btn_init.pack(side="left", padx=(0, 10))
+        self.btn_read = ttk.Button(row, text="④ 读取课程参数", command=self.on_read_course)
+        self.btn_read.pack(side="left")
         self.lb_login = ttk.Label(t2, text="登录状态：未知", font=("", 10))
         self.lb_login.pack(anchor="w", padx=12, pady=6)
         self.t2out = scrolledtext.ScrolledText(t2, height=14, state="disabled", font=("Consolas", 9))
@@ -506,6 +517,57 @@ class App:
                 self._emit(("login", f"登录状态：检查出错 {e}"))
         threading.Thread(target=work, daemon=True).start()
 
+    def on_read_course(self):
+        """从浏览器当前页面读取 courseId/clazzid/enc/cpi，填进设置（换电脑/换账号必用）。"""
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        self.status.set("正在读取浏览器里的课程参数…")
+
+        def work():
+            try:
+                env = script_env(self.cfg)
+                p = subprocess.run(self_base_cmd() + ["--read-course"], env=env,
+                                   capture_output=True, text=True, timeout=60)
+                out = ((p.stdout or "") + (p.stderr or "")).strip()
+                line = [x for x in out.splitlines() if x.startswith("URL|")]
+                if not line:
+                    self._emit(("t2", "读取失败：没有拿到页面地址。\n" + out[-500:]))
+                    self._emit(("status", "读取课程参数失败"))
+                    return
+                url = line[0][4:].strip()
+                import urllib.parse
+                qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+                need = ["courseId", "clazzid", "enc"]
+                if not all(qs.get(k) for k in need):
+                    self._emit(("t2", "当前页面不是课程页：请在专用浏览器里打开课程（进入学习）后，再点这个按钮。\n当前地址：" + url[:120]))
+                    self._emit(("status", "当前页不是课程页"))
+                    return
+                self.root.after(0, lambda: self._apply_course_params(url, qs))
+            except Exception as e:
+                self._emit(("t2", f"读取出错：{e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_course_params(self, url, qs):
+        import urllib.parse
+        host = urllib.parse.urlsplit(url).netloc or "mooc1-3.chaoxing.com"
+        self.vars["courseId"].set(qs.get("courseId", ""))
+        self.vars["clazzid"].set(qs.get("clazzid", ""))
+        self.vars["enc"].set(qs.get("enc", ""))
+        self.vars["cpi"].set(qs.get("cpi", ""))
+        if qs.get("chapterId"):
+            self.vars["checkChapterId"].set(qs.get("chapterId"))
+        home = (f"https://{host}/mycourse/studentcourse?courseId={qs.get('courseId','')}"
+                f"&cpi={qs.get('cpi','')}&clazzid={qs.get('clazzid','')}&enc={qs.get('enc','')}")
+        self.vars["courseHomeUrl"].set(home)
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        msg = ("已读取课程参数：\n"
+               f"courseId={qs.get('courseId','')}\nclazzid={qs.get('clazzid','')}\n"
+               f"enc={qs.get('enc','')[:24]}…\ncpi={qs.get('cpi','')}\n"
+               "下一步：点「③ 抓取课程章节」，再回「刷课」页开始。")
+        self._emit(("t2", msg))
+        self._emit(("status", "课程参数已更新"))
+
     def on_init_course(self):
         self.cfg = self._cfg_from_ui()
         save_config(self.cfg)
@@ -543,6 +605,9 @@ class App:
                     "先启动浏览器登录，然后点「③ 抓取课程章节」。\n\n现在就去抓取吗？"):
                 return
             self.on_init_course()
+            return
+        if not (self.cfg.get("enc") or "").strip():
+            messagebox.showwarning("缺少课程参数", "enc 等课程参数为空。\n请先登录，在「登录与课程」页点「④ 读取课程参数」。")
             return
         if not cdp_up(self.cfg["cdpPort"]):
             messagebox.showwarning("浏览器未就绪", "专用浏览器没在运行，请先到「登录与课程」页启动。")
