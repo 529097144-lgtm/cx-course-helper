@@ -26,6 +26,17 @@ def main():
         print("NO_PAGE")
         return 1
     p = cdp.Page(target=pages[0])
+    # 浏览器已经在课程章节页时直接判断，不再跳到配置里的旧 URL（旧 enc 会踢到错误页）
+    try:
+        cur_url = p.eval("location.href") or ""
+        cur_title = p.title() or ""
+        cur_text = p.eval("(document.body.innerText||'').slice(0,300)") or ""
+    except Exception:
+        cur_url, cur_title, cur_text = "", "", ""
+    if ("studentstudy" in cur_url and "mooc" in cur_url and "passport2" not in cur_url
+            and ("学生学习" in cur_title or "回到课程" in cur_text)):
+        print("OK|" + cur_title + "|" + cur_text.replace("\n", " ")[:60])
+        return 0
     try:
         p.navigate(URL, wait=8)
     except Exception as e:

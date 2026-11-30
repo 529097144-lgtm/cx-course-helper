@@ -1,6 +1,6 @@
 # cx-course-helper
 
-当前版本：**v1.1.1**（更新记录见 [CHANGELOG.md](CHANGELOG.md)）
+当前版本：**v1.1.2**（更新记录见 [CHANGELOG.md](CHANGELOG.md)）
 
 > 学习通（超星）网课辅助工具，**独立桌面应用**：双击 exe 即用，不需要 Python、不需要 DeepSeek Harness。
 >

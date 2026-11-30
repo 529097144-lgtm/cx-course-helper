@@ -54,6 +54,7 @@ DEFAULTS = {
     "workdir": os.path.join(CONFIG_DIR, "work"),
     "edgePath": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     "cdpPort": 9222,
+    "moocHost": "mooc1-3.chaoxing.com",
     # 课程参数留空：首次使用请到「设置」页按自己的课程填写
     "courseId": "",
     "clazzid": "",
@@ -159,9 +160,10 @@ def script_env(cfg):
         "DSH_CX_CLAZZID": str(cfg.get("clazzid") or ""),
         "DSH_CX_ENC": str(cfg.get("enc") or ""),
         "DSH_CX_CPI": str(cfg.get("cpi") or ""),
+        "DSH_CX_MOOC_HOST": cfg.get("moocHost") or DEFAULTS["moocHost"],
         "DSH_CX_COURSE_HOME": cfg.get("courseHomeUrl") or "",
         "DSH_CX_CHECK_URL": (
-            "https://mooc1-3.chaoxing.com/mooc-ans/mycourse/studentstudy?"
+            f"https://{cfg.get('moocHost') or DEFAULTS['moocHost']}/mooc-ans/mycourse/studentstudy?"
             f"chapterId={cfg.get('checkChapterId') or ''}"
             f"&courseId={cfg.get('courseId') or ''}"
             f"&clazzid={cfg.get('clazzid') or ''}"
@@ -392,11 +394,11 @@ class App:
         row.pack(fill="x", padx=12, pady=14)
         self.btn_browser = ttk.Button(row, text="① 启动专用浏览器", command=self.on_browser)
         self.btn_browser.pack(side="left", padx=(0, 10))
-        self.btn_login = ttk.Button(row, text="② 检查登录", command=self.on_check_login)
+        self.btn_login = ttk.Button(row, text="④ 检查登录", command=self.on_check_login)
         self.btn_login.pack(side="left", padx=(0, 10))
         self.btn_init = ttk.Button(row, text="③ 抓取课程章节", command=self.on_init_course)
         self.btn_init.pack(side="left", padx=(0, 10))
-        self.btn_read = ttk.Button(row, text="④ 读取课程参数", command=self.on_read_course)
+        self.btn_read = ttk.Button(row, text="② 读取课程参数", command=self.on_read_course)
         self.btn_read.pack(side="left")
         self.lb_login = ttk.Label(t2, text="登录状态：未知", font=("", 10))
         self.lb_login.pack(anchor="w", padx=12, pady=6)
@@ -411,6 +413,7 @@ class App:
             ("workdir", "工作目录"),
             ("edgePath", "Edge 路径"),
             ("cdpPort", "调试端口"),
+            ("moocHost", "mooc 主机（如 mooc1.chaoxing.com）"),
             ("courseId", "课程ID"),
             ("clazzid", "班级ID"),
             ("enc", "enc"),
@@ -576,6 +579,8 @@ class App:
         self.vars["cpi"].set(qs.get("cpi", ""))
         if qs.get("chapterId"):
             self.vars["checkChapterId"].set(qs.get("chapterId"))
+        if host:
+            self.vars["moocHost"].set(host)
         # 抓章节只需要一个「能打开且带有效 enc 的页面」：
         # 如果当前就是章节页(studentstudy)，直接用它当课程主页 URL，最稳
         if qs.get("chapterId") and "studentstudy" in url:
@@ -592,7 +597,8 @@ class App:
                f"enc={qs.get('enc','')[:24]}…\ncpi={qs.get('cpi','')}\n"
                "下一步：点「③ 抓取课程章节」，再回「刷课」页开始。")
         self._emit(("t2", msg))
-        self._emit(("status", "课程参数已更新"))
+        self._emit(("status", "课程参数已更新，正在自动抓取章节…"))
+        self.root.after(300, self.on_init_course)
 
     def on_init_course(self):
         self.cfg = self._cfg_from_ui()

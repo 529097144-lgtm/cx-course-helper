@@ -29,6 +29,7 @@ COURSE = {
     "clazzid": os.environ.get("DSH_CX_CLAZZID", ""),
     "enc": os.environ.get("DSH_CX_ENC", ""),
     "cpi": os.environ.get("DSH_CX_CPI", ""),
+    "host": os.environ.get("DSH_CX_MOOC_HOST", "mooc1-3.chaoxing.com"),
 }
 
 
@@ -92,7 +93,7 @@ def save_state(st):
 
 
 def chapter_url(chid):
-    return (f"https://mooc1-3.chaoxing.com/mooc-ans/mycourse/studentstudy?chapterId={chid}"
+    return (f"https://{COURSE.get('host') or 'mooc1-3.chaoxing.com'}/mooc-ans/mycourse/studentstudy?chapterId={chid}"
             f"&courseId={COURSE['courseId']}&clazzid={COURSE['clazzid']}&enc={COURSE['enc']}")
 
 
