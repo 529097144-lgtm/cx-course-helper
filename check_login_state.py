@@ -37,6 +37,10 @@ def main():
     if "passport2.chaoxing.com/login" in url or "用户登录" in title or "用户登录" in text[:40]:
         print("NEED_LOGIN")
         return 2
+    # 会话有效但课程 enc 失效（常见于换电脑/换账号后还带着旧的课程参数）
+    if "校验失败" in text or "温馨提示" in title:
+        print("OK_ENC_INVALID|" + title[:20] + "|已登录，但课程参数(enc)无效，需要重新读取课程参数")
+        return 0
     # 正向证据：课程页 URL + 学生学习页特征（回到课程/目录/任务点）
     url_ok = ("mooc1" in url and "/mycourse/" in url)
     page_ok = ("学生学习" in title) or ("回到课程" in text) or ("任务点" in text) or ("目录" in text)

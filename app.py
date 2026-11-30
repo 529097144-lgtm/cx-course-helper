@@ -524,7 +524,9 @@ class App:
                 p = subprocess.run(self_base_cmd() + ["--check-login"], env=script_env(self.cfg),
                                    capture_output=True, text=True, timeout=120)
                 out = (p.stdout or "") + (p.stderr or "")
-                if "OK|" in out:
+                if "OK_ENC_INVALID" in out:
+                    self._emit(("login", "登录状态：✅ 已登录（⚠ 但课程 enc 无效 → 请打开你的课程页后点「④ 读取课程参数」）"))
+                elif "OK|" in out:
                     self._emit(("login", "登录状态：✅ 已登录"))
                 elif "NEED_LOGIN" in out:
                     self._emit(("login", "登录状态：❌ 未登录（请在专用浏览器里扫码）"))
