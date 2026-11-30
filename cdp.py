@@ -40,7 +40,12 @@ class Page:
         if not t:
             raise RuntimeError("no matching page target")
         self.target = t
-        self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=30)
+        try:
+            # Chromium 新版默认拒绝带 Origin 的 DevTools WebSocket（403 Forbidden）；
+            # suppress_origin 让 websocket-client 根本不发 Origin，就不再需要 --remote-allow-origins
+            self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=30, suppress_origin=True)
+        except TypeError:
+            self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=30)
         self._id = 0
         self.send("Page.enable")
         self.send("Runtime.enable")

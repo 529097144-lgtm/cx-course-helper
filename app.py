@@ -199,6 +199,7 @@ def launch_browser(cfg):
         cfg["edgePath"],
         f"--user-data-dir={profile}",
         f"--remote-debugging-port={cfg['cdpPort']}",
+        "--remote-allow-origins=*",
         "--no-first-run",
         "--no-default-browser-check",
         cfg.get("loginUrl") or DEFAULTS["loginUrl"],

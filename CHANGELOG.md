@@ -1,5 +1,10 @@
 ﻿# 更新记录
 
+## 1.1.3
+- 修复：新版 Edge 对带 Origin 的 DevTools WebSocket 返回 403（报错 `Handshake status 403 Forbidden / Rejected an incoming WebSocket connection`）——
+  CDP 连接改为 `suppress_origin=True`，同时启动浏览器时加 `--remote-allow-origins=*`
+- 影响：换一台电脑时「读取课程参数 / 抓取章节 / 检查登录」全部因为连不上浏览器而失败，此版本修复
+
 ## 1.1.2
 - 修复：不同账号/学校可能在不同 mooc 主机（mooc1 / mooc1-3），新增「mooc 主机」配置并从浏览器自动读取
 - 修复：检查登录/抓取章节优先用浏览器当前已打开的课程页，不再跳回旧配置 URL 被 enc 校验失败页挡住
