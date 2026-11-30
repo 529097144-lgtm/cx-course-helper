@@ -272,6 +272,29 @@ def open_tab(page, i):
     return page.eval(f"(() => {{ const el = document.getElementById('dct{i}'); if(!el) return 'no tab'; el.click(); return 'ok'; }})()")
 
 
+def switch_tab(page, idx, tries=4):
+    """切到第 idx 个任务点 tab，并确认它真的变成当前 tab。"""
+    want = "dct%d" % idx
+    for _ in range(tries):
+        info = page.eval("""
+        (() => {
+          const out = [];
+          for (let i = 1; i <= 9; i++) {
+            const el = document.getElementById('dct' + i);
+            if (!el) break;
+            out.push({id: el.id, cls: String(el.className), text: (el.innerText||'').trim()});
+          }
+          return out;
+        })()
+        """) or []
+        cur = [x for x in info if "currents" in (x.get("cls") or "")]
+        if cur and cur[0].get("id") == want:
+            return True
+        open_tab(page, idx)
+        time.sleep(1.4)
+    return False
+
+
 def quiz_result_text(page, timeout=90):
     """提交后等待出成绩。返回 (text, score)。"""
     end = time.time() + timeout
@@ -374,7 +397,28 @@ def handle_chapter(page, chid, title, tag=""):
         time.sleep(3)
         st = wait_page_ready(page, timeout=20)
     if not st:
-        return "empty", "page not ready"
+        # 页面本身可能已经加载，只是 #iframe 里没内容：用任务点 tab 判断是不是父章节（目录页）
+        txt = ""
+        try:
+            txt = page.eval("(document.body.innerText||'').slice(0,300)") or ""
+        except Exception:
+            pass
+        if "章节未开放" in txt:
+            log(f"{tag} 章节未开放，跳过（稍后重试）")
+            return "locked", "章节未开放"
+        tabs_probe = page.eval(JS_TABS) or []
+        title = ""
+        try:
+            title = page.title() or ""
+        except Exception:
+            pass
+        if not tabs_probe and "学生学习" in title:
+            time.sleep(2.0)
+            tabs_probe2 = page.eval(JS_TABS) or []
+            if not tabs_probe2:
+                return "empty", "no task tabs（目录页/父章节）"
+        # 页面没加载出来通常是限流/网络抖动，不能当成「空章节」永久跳过
+        return "unknown", "page not ready"
     time.sleep(1.0)
     tabs = page.eval(JS_TABS)
     log(f"{tag} 章节 {title} 任务点标签: {[t['text'] for t in tabs]}")
@@ -385,13 +429,21 @@ def handle_chapter(page, chid, title, tag=""):
     problems = []
     for tb in tabs:
         name = tb["text"]
-        open_tab(page, tb["i"])
-        time.sleep(2.2)
+        if not switch_tab(page, tb["i"]):
+            results.append((name, "tab switch failed"))
+            problems.append(f"{name}:切换任务点失败")
+            continue
+        time.sleep(1.6)
         st = wait_page_ready(page, timeout=25)
         if not st:
             results.append((name, "page not ready"))
             problems.append(f"{name}:页面未就绪")
             continue
+        # 视频 iframe 渲染可能慢，最多等 6 秒再判定「没有视频」
+        for _ in range(6):
+            if count_videos(page) > 0:
+                break
+            time.sleep(1.0)
         if count_videos(page) > 0:
             durs = watch_videos(page, tag=f"{tag}/{name}")
             total_dur += sum(durs)
@@ -413,8 +465,8 @@ def handle_chapter(page, chid, title, tag=""):
         for attempt in range(3):
             for tb in tabs:
                 if "测验" in tb["text"]:
-                    open_tab(page, tb["i"])
-                    time.sleep(2.0)
+                    switch_tab(page, tb["i"])
+                    time.sleep(1.6)
                     break
             dismiss_dialogs(page)
             quiz_ok, quiz_score, quiz_note = quiz_smart.do_quiz_smart(

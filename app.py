@@ -43,7 +43,6 @@ DEFAULTS = {
     "cpi": "",
     "checkChapterId": "",
     "courseHomeUrl": "",
-                      "&cpi=598302952&clazzid=158221760&enc=f24762be5aebe6c69264cf44737f0ab2"),
     "loginUrl": "https://passport2.chaoxing.com/login",
     "llmBase": "https://api.deepseek.com/v1",
     "llmModel": "deepseek-chat",
