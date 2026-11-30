@@ -1,0 +1,541 @@
+# -*- coding: utf-8 -*-
+"""学习通 web 端《上海市大学生安全教育》自动刷课：
+   逐章：看视频（任务点1）→ 做学习测验（任务点2）→ 下一章。
+   必修（1.x）刷完后继续选修（2.x）到指定任务点数。
+
+用法: python course_watch.py [--phase required|elective|both] [--max-hours N]
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cdp
+import quiz_web
+import quiz_smart
+import videoquiz
+
+WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(WORK, "state.json")
+LOG = os.path.join(WORK, "run.log")
+SHOTS = os.path.join(WORK, "shots")
+COURSE = {
+    "courseId": os.environ.get("DSH_CX_COURSE_ID", ""),
+    "clazzid": os.environ.get("DSH_CX_CLAZZID", ""),
+    "enc": os.environ.get("DSH_CX_ENC", ""),
+    "cpi": os.environ.get("DSH_CX_CPI", ""),
+}
+
+
+LOG_FN = None
+STOP = {"flag": False}
+
+
+def should_stop():
+    return bool(STOP.get("flag"))
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    if LOG_FN:
+        try:
+            LOG_FN(line)
+        except Exception:
+            pass
+
+
+def load_state():
+    if os.path.exists(STATE):
+        try:
+            return json.loads(open(STATE, encoding="utf-8").read())
+        except Exception:
+            pass
+    return {"required_done": [], "elective_done": [], "failed": [], "taskpoints": 0}
+
+
+def save_state(st):
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+
+
+def chapter_url(chid):
+    return (f"https://mooc1-3.chaoxing.com/mooc-ans/mycourse/studentstudy?chapterId={chid}"
+            f"&courseId={COURSE['courseId']}&clazzid={COURSE['clazzid']}&enc={COURSE['enc']}")
+
+
+# ---------- 页面操作 ----------
+
+JS_TABS = """
+(() => {
+  const out = [];
+  for (let i = 1; i <= 9; i++) {
+    const el = document.getElementById('dct' + i);
+    if (!el) break;
+    out.push({i: i, text: (el.innerText || '').trim()});
+  }
+  return out;
+})()
+"""
+
+
+def wait_page_ready(page, timeout=40):
+    """等到 #iframe 里出现内容（视频/测验/文档任一）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        st = page.eval("""
+        (() => {
+          const l1 = document.getElementById('iframe');
+          if (!l1 || !l1.contentDocument) return {ready:false, why:'no l1'};
+          const d = l1.contentDocument;
+          if (!d.body) return {ready:false, why:'no body'};
+          const txt = (d.body.innerText || '').trim();
+          const hasVideo = !!d.querySelector('iframe.ans-insertvideo-online');
+          const hasModule = !!d.querySelector('iframe');
+          return {ready: (hasVideo || hasModule || txt.length > 10), why: 'ok',
+                  hasVideo: hasVideo, hasModule: hasModule, len: txt.length,
+                  title: document.title, chapterTitle: (document.querySelector('.chaptit, .chapterTitle, .ml10, span')||{innerText:''}).innerText.slice(0,30)};
+        })()
+        """)
+        if st and st.get("ready"):
+            return st
+        time.sleep(1.2)
+    return None
+
+
+def count_videos(page):
+    return page.eval("""
+    (() => {
+      const l1 = document.getElementById('iframe');
+      if (!l1 || !l1.contentDocument) return 0;
+      return l1.contentDocument.querySelectorAll('iframe.ans-insertvideo-online').length;
+    })()
+    """)
+
+
+def video_state(page, idx=0):
+    return page.eval("""
+    (() => {
+      const l1 = document.getElementById('iframe');
+      if (!l1 || !l1.contentDocument) return null;
+      const vfs = l1.contentDocument.querySelectorAll('iframe.ans-insertvideo-online');
+      const vf = vfs[%d];
+      if (!vf || !vf.contentDocument) return null;
+      const v = vf.contentDocument.querySelector('video');
+      if (!v) return null;
+      return {t: v.currentTime, dur: v.duration, paused: v.paused, ended: v.ended, rs: v.readyState};
+    })()
+    """ % idx)
+
+
+def video_play(page, idx=0):
+    return page.eval("""
+    (() => {
+      const l1 = document.getElementById('iframe');
+      const vfs = l1.contentDocument.querySelectorAll('iframe.ans-insertvideo-online');
+      const vf = vfs[%d];
+      if (!vf || !vf.contentDocument) return 'no iframe';
+      const v = vf.contentDocument.querySelector('video');
+      if (!v) return 'no video';
+      v.muted = true;
+      if (!v.__autoResume) {
+        v.__autoResume = true;
+        v.addEventListener('pause', function(){
+          if (!v.ended && v.currentTime < (v.duration || 1e9) - 1) {
+            setTimeout(function(){ try { v.play(); } catch(e) {} }, 200);
+          }
+        });
+      }
+      try { v.play(); } catch(e) { return 'play err ' + e.message; }
+      return 'ok';
+    })()
+    """ % idx)
+
+
+def watch_videos(page, tag=""):
+    """把当前 tab 里的视频都播完，返回播放的时长列表。"""
+    n = count_videos(page)
+    durs = []
+    for k in range(n):
+        st = video_state(page, k)
+        if st is None:
+            continue
+        r = video_play(page, k)
+        log(f"{tag} 视频{k+1}/{n} 开始播放 ({r})")
+        started = time.time()
+        last_t = -1
+        stall = 0
+        while True:
+            if should_stop():
+                log(f"{tag} 收到停止指令，放弃当前视频")
+                return durs
+            time.sleep(3.5)
+            st = video_state(page, k)
+            if st is None:
+                break
+            t, dur = st.get("t") or 0, st.get("dur")
+            if st.get("ended") or (dur and t >= dur - 0.8):
+                # 可能是分段视频：等几秒看是否自动切到下一段
+                time.sleep(3.5)
+                st2 = video_state(page, k)
+                if st2 and not st2.get("ended") and (st2.get("t") or 0) < ((st2.get("dur") or 1e9) - 1):
+                    last_t = st2.get("t") or 0
+                    stall = 0
+                    continue
+                break
+            try:
+                if videoquiz.handle_popup(page, log=log):
+                    time.sleep(1.0)
+                    continue
+            except Exception as e:
+                log(f"{tag} 弹题处理异常：{e!r}")
+            if st.get("paused"):
+                video_play(page, k)
+            if abs(t - last_t) < 0.3:
+                stall += 1
+                if stall >= 12:  # ~42 秒没动
+                    log(f"{tag} 视频{k+1} 卡住，重新加载")
+                    try:
+                        page.eval("document.getElementById('iframe').contentWindow.location.reload()")
+                    except Exception:
+                        pass
+                    time.sleep(4)
+                    break
+            else:
+                stall = 0
+            last_t = t
+            if time.time() - started > 3600:
+                log(f"{tag} 视频{k+1} 超过 1 小时，放弃")
+                break
+        st = video_state(page, k)
+        if st and st.get("dur"):
+            durs.append(st["dur"])
+            log(f"{tag} 视频{k+1} 完成：{int(st['dur']//60)}分{int(st['dur']%60)}秒")
+        time.sleep(1.5)
+    return durs
+
+
+
+def dismiss_dialogs(page):
+    """关掉各种“任务点已完成/确定”小弹窗。"""
+    try:
+        r = page.eval("""
+        (() => {
+          const btns = [...document.querySelectorAll('a,button,span,div')].filter(function(el){
+            const t = (el.innerText || '').trim();
+            if (!(t === '确定' || t === '关闭' || t === '知道了' || t === '继续学习')) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && r.top >= 0 && r.top < window.innerHeight;
+          });
+          if (btns.length) { btns[btns.length-1].click(); return 'clicked ' + btns.length; }
+          return 'none';
+        })()
+        """)
+        return r
+    except Exception:
+        return 'err'
+
+
+def open_tab(page, i):
+    return page.eval(f"(() => {{ const el = document.getElementById('dct{i}'); if(!el) return 'no tab'; el.click(); return 'ok'; }})()")
+
+
+def quiz_result_text(page, timeout=90):
+    """提交后等待出成绩。返回 (text, score)。"""
+    end = time.time() + timeout
+    last = ""
+    while time.time() < end:
+        t = page.eval("""
+        (() => {
+          try {
+            const l1 = document.getElementById('iframe');
+            const l2 = l1.contentDocument.querySelector('iframe');
+            const l3 = l2.contentDocument.querySelector('iframe');
+            if (!l3 || !l3.contentDocument) return '';
+            return (l3.contentDocument.body.innerText || '').slice(0, 600);
+          } catch(e) { return ''; }
+        })()
+        """)
+        if t and ("本次成绩" in t or "已完成" in t):
+            last = t
+            import re
+            m = re.search(r"本次成绩[:：]\s*([0-9.]+)", t)
+            return t, (float(m.group(1)) if m else None)
+        if t:
+            last = t
+        time.sleep(2)
+    return last, None
+
+
+def do_quiz(page, tag=""):
+    """完成学习测验。返回 (ok, score, note)。"""
+    chain = None
+    for _ in range(20):
+        chain = page.eval(quiz_web.JS_FIND_WORK)
+        if isinstance(chain, dict):
+            # 已批阅/已完成：直接算过，不再走答题流程（已批阅页面解析会出错）
+            _t = str(chain.get("title") or "") + str(chain.get("text") or "")
+            if ("已批阅" in _t) or ("已完成" in _t):
+                return True, 100, "已完成（已批阅）"
+            if chain.get("ok"):
+                break
+        time.sleep(1.2)
+    if not chain or not isinstance(chain, dict) or not chain.get("ok"):
+        return False, None, f"no quiz chain: {chain}"
+    try:
+        ok, info = quiz_web.solve_quiz(page, tag=tag)
+    except Exception as e:
+        return False, None, f"solve err: {e}"
+    if not ok:
+        return False, None, str(info)
+    if info["missing"]:
+        return False, None, f"unanswered: {info['missing']}"
+    # 提交
+    page.eval(quiz_web.js("""
+      try {
+        if (typeof WIN.btnBlueSubmit === 'function') { WIN.btnBlueSubmit(); return 'called'; }
+        const el = DOC.querySelector('.Btn_blue_1');
+        if (el) { el.click(); return 'clicked'; }
+        return 'not found';
+      } catch(e) { return 'err ' + e.message; }
+    """))
+    time.sleep(1.6)
+    # 确认弹窗
+    page.eval(quiz_web.js("""
+      const btns = Array.from(DOC.querySelectorAll('a,button,span,div')).filter(function(el){
+        const t = (el.innerText || '').trim();
+        return (t === '确定' || t === '确认') && el.getBoundingClientRect().width > 0;
+      });
+      if (btns.length) { btns[btns.length-1].click(); return 'confirmed'; }
+      return 'no confirm';
+    """))
+    text, score = quiz_result_text(page)
+    ok = bool(text and ("已完成" in text or (score is not None and score >= 60)))
+    return ok, score, text[:120]
+
+
+def handle_chapter(page, chid, title, tag=""):
+    """返回 (ok, info)。ok = 该章任务点全部完成。"""
+    page.send("Page.bringToFront")
+    time.sleep(2)
+    page.navigate(chapter_url(chid), wait=5.5)
+    # 章节未开放：快速跳过（记到 locked 列表，稍后重试）
+    st = wait_page_ready(page, timeout=20)
+    if not st:
+        txt = ""
+        try:
+            txt = page.eval("(document.body.innerText||'').slice(0,80)")
+        except Exception:
+            pass
+        if "章节未开放" in (txt or ""):
+            log(f"{tag} 章节未开放，跳过（稍后重试）")
+            return "locked", "章节未开放"
+        page.eval("location.reload()")
+        time.sleep(3)
+        st = wait_page_ready(page, timeout=20)
+    if not st:
+        return False, "page not ready"
+    time.sleep(1.0)
+    tabs = page.eval(JS_TABS)
+    log(f"{tag} 章节 {title} 任务点标签: {[t['text'] for t in tabs]}")
+    if not tabs:
+        return False, "no tabs"
+    total_dur = 0.0
+    results = []
+    for tb in tabs:
+        name = tb["text"]
+        open_tab(page, tb["i"])
+        time.sleep(2.2)
+        st = wait_page_ready(page, timeout=25)
+        if not st:
+            results.append((name, "page not ready"))
+            continue
+        if count_videos(page) > 0:
+            durs = watch_videos(page, tag=f"{tag}/{name}")
+            total_dur += sum(durs)
+            results.append((name, f"video x{len(durs)} {int(sum(durs))}s"))
+            dismiss_dialogs(page)
+            time.sleep(1.0)
+        else:
+            txt = page.eval("""
+            (() => { const l1 = document.getElementById('iframe');
+              return l1 && l1.contentDocument ? (l1.contentDocument.body.innerText||'').slice(0,60) : ''; })()
+            """)
+            results.append((name, f"no video: {txt[:30]}"))
+    # 测验 tab 里回答
+    quiz_ok, quiz_score, quiz_note = None, None, ""
+    if any("测验" in t["text"] for t in tabs):
+        for attempt in range(3):
+            for tb in tabs:
+                if "测验" in tb["text"]:
+                    open_tab(page, tb["i"])
+                    time.sleep(2.0)
+                    break
+            dismiss_dialogs(page)
+            quiz_ok, quiz_score, quiz_note = quiz_smart.do_quiz_smart(page, tag=f"{tag}/q{attempt+1}", max_attempts=14, log=log)
+            results.append(("测验", f"try{attempt+1} ok={quiz_ok} score={quiz_score} {quiz_note[:50]}"))
+            if quiz_ok and (quiz_score is None or quiz_score >= 60):
+                break
+            log(f"{tag} 测验未通过（score={quiz_score}），重做")
+            time.sleep(2)
+    ok = (quiz_ok is not False)
+    return ok, {"results": results, "duration": total_dur, "quiz_score": quiz_score}
+
+
+def run(phase="required", max_hours=20, start_index=0, log_fn=None):
+    global LOG_FN
+    LOG_FN = log_fn
+    args = argparse.Namespace(phase=phase, max_hours=max_hours, start_index=start_index, slow=True)
+
+    os.makedirs(SHOTS, exist_ok=True)
+    log(f"工作目录：{WORK}")
+    chapters = json.loads(open(os.path.join(WORK, "chapters_raw.json"), encoding="utf-8").read())
+    # 去重、按顺序
+    seen = set()
+    chs = []
+    for c in chapters:
+        if not c.get("chapterId") or c["chapterId"] in seen:
+            continue
+        seen.add(c["chapterId"])
+        chs.append(c)
+    for c in chs:
+        t = c["text"]
+        m = re.search(r"(\d+(?:\.\d+)+)", t)
+        c["no"] = m.group(1) if m else ""
+        parts = c["no"].split(".") if c["no"] else []
+        c["kind"] = "other"
+        if len(parts) >= 3:
+            if parts[0] == "1":
+                c["kind"] = "required"
+            elif parts[0] == "2":
+                c["kind"] = "elective"
+    required = [c for c in chs if c["kind"] == "required"]
+    elective = [c for c in chs if c["kind"] == "elective"]
+    log(f"章节数：必修 {len(required)}，选修 {len(elective)}")
+
+    st = load_state()
+    done = set(st["required_done"]) | set(st["elective_done"])
+    todo = []
+    if args.phase in ("required", "both"):
+        todo += [c for c in required if c["chapterId"] not in done]
+    if args.phase in ("elective", "both"):
+        # 选修只需要 17 个任务点，约 9 章；留余量取 12 章
+        todo += [c for c in elective if c["chapterId"] not in done][:10]
+    log(f"待处理章节 {len(todo)} 个")
+
+    # 选一个专用标签页（优先已有 studentstudy/studentcourse 页）
+    page = None
+    for key in ("studentstudy", "studentcourse?courseId="):
+        t = cdp.find_page(url_part=key)
+        if t:
+            page = cdp.Page(target=t)
+            break
+    if page is None:
+        for t in cdp.list_targets():
+            if t.get("type") == "page":
+                page = cdp.Page(target=t)
+                break
+    if page is None:
+        raise SystemExit("no page target")
+    log("专用标签页: " + str(page.target.get("id")) + " url=" + str(page.target.get("url"))[:80])
+
+    log("开始刷课")
+    start = time.time()
+    for i, c in enumerate(todo):
+        if should_stop():
+            log("收到停止指令，退出")
+            return
+        if time.time() - start > args.max_hours * 3600:
+            log("达到最大运行时长，停止")
+            break
+        tag = f"[{i+1}/{len(todo)} {c['no']}]"
+        log(f"{tag} 开始：{c['text']}")
+        try:
+            ok, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+        except Exception as e:
+            log(f"{tag} 异常：{e!r}")
+            with open(os.path.join(WORK, "crash.log"), "a", encoding="utf-8") as f:
+                f.write(f"{tag} {traceback.format_exc()}\n")
+            ok, info = False, "exception"
+        if ok == "locked":
+            st.setdefault("locked", [])
+            if c["chapterId"] not in st["locked"]:
+                st["locked"].append(c["chapterId"])
+            log(f"{tag} 已加入待重试（锁定），本轮先停，转入等待循环")
+            save_state(st)
+            break
+        if ok:
+            key = "required_done" if c["kind"] == "required" else "elective_done"
+            if c["chapterId"] not in st[key]:
+                st[key].append(c["chapterId"])
+            st["taskpoints"] = len(st["required_done"]) + len(st["elective_done"])
+            log(f"{tag} 完成：{json.dumps(info, ensure_ascii=False)[:200]}")
+        else:
+            st["failed"].append({"chapterId": c["chapterId"], "text": c["text"],
+                                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "info": str(info)[:200]})
+            log(f"{tag} 失败：{str(info)[:200]}")
+        save_state(st)
+        # 慢速模式：章节之间多等一会，模拟真人节奏，避免触发平台限流
+        gap = 30
+        log(f"{tag} 等待 {gap}s 再进入下一节")
+        time.sleep(gap)
+    # 一轮结束：按课程顺序等待下一个未完成章节开放（每 3 分钟探测一次）
+    while time.time() - start < args.max_hours * 3600:
+        if should_stop():
+            log("收到停止指令，退出等待循环")
+            return
+        st = load_state()
+        done_ids = set(st["required_done"]) | set(st["elective_done"])
+        pending = [c for c in todo if c["chapterId"] not in done_ids]
+        if not pending:
+            break
+        c = pending[0]
+        tag = f"[wait {c['no']}]"
+        log(f"{tag} 探测：{c['text']}")
+        try:
+            ok, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+        except Exception as e:
+            log(f"{tag} 异常：{e!r}")
+            time.sleep(120)
+            continue
+        if ok == "locked":
+            log(f"{tag} 未开放，3 分钟后再试")
+            time.sleep(180)
+            continue
+        st = load_state()
+        if ok:
+            key = "required_done" if c["kind"] == "required" else "elective_done"
+            if c["chapterId"] not in st[key]:
+                st[key].append(c["chapterId"])
+            if c["chapterId"] in st.get("locked", []):
+                st["locked"].remove(c["chapterId"])
+            save_state(st)
+            log(f"{tag} 完成（累计必修 {len(st['required_done'])} 节）")
+        else:
+            log(f"{tag} 失败：{str(info)[:120]}，等 2 分钟再试")
+            time.sleep(120)
+    log("本轮结束")
+
+
+def _cli_main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", default="required", choices=["required", "elective", "both"])
+    ap.add_argument("--max-hours", type=float, default=20)
+    ap.add_argument("--start-index", type=int, default=0)
+    ap.add_argument("--slow", action="store_true")
+    a = ap.parse_args()
+    run(phase=a.phase, max_hours=a.max_hours, start_index=a.start_index)
+
+
+if __name__ == "__main__":
+    _cli_main()

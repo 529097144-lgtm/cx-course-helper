@@ -1,0 +1,553 @@
+# -*- coding: utf-8 -*-
+"""学习通刷课助手 —— 独立桌面应用（tkinter GUI，可用 PyInstaller 打包成 exe）。
+
+功能：
+  · 启动专用 Edge（独立 profile + 调试端口），手机扫码登录
+  · 一键抓取课程章节树
+  · 后台刷课（视频 / 视频弹题 / 章节测验），可停止
+  · 进度与日志实时显示
+  · 课程参数、Edge 路径、LLM Key 等可视化配置
+
+依赖：仅标准库 + 本目录的 watch_core.py 等模块（打包后全部内置）。
+"""
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+
+FROZEN = getattr(sys, "frozen", False)
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else os.path.dirname(os.path.abspath(__file__))
+RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
+CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "cx-helper")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+DEFAULTS = {
+    "workdir": os.path.join(CONFIG_DIR, "work"),
+    "edgePath": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "cdpPort": 9222,
+    # 课程参数留空：首次使用请到「设置」页按自己的课程填写（见 README「配置」）
+    "courseId": "",
+    "clazzid": "",
+    "enc": "",
+    "cpi": "",
+    "checkChapterId": "",
+    "courseHomeUrl": "",
+    "loginUrl": "https://passport2.chaoxing.com/login",
+    "llmBase": "https://api.deepseek.com/v1",
+    "llmModel": "deepseek-chat",
+    "llmKey": "",
+}
+
+# ---------------------------------------------------------------- 配置
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update({k: v for k, v in data.items() if v is not None})
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def script_env(cfg):
+    env = dict(os.environ)
+    env.update({
+        "DSH_CX_WORKDIR": cfg["workdir"],
+        "DSH_CX_CDP_PORT": str(cfg["cdpPort"]),
+        "DSH_CX_OCR": os.path.join(RES_DIR, "ocr.ps1"),
+        "DSH_CX_LLM_KEY": str(cfg.get("llmKey") or ""),
+        "DSH_CX_LLM_BASE": cfg.get("llmBase") or DEFAULTS["llmBase"],
+        "DSH_CX_LLM_MODEL": cfg.get("llmModel") or DEFAULTS["llmModel"],
+        "DSH_CX_COURSE_ID": str(cfg.get("courseId") or ""),
+        "DSH_CX_CLAZZID": str(cfg.get("clazzid") or ""),
+        "DSH_CX_ENC": str(cfg.get("enc") or ""),
+        "DSH_CX_CPI": str(cfg.get("cpi") or ""),
+        "DSH_CX_COURSE_HOME": cfg.get("courseHomeUrl") or "",
+        "DSH_CX_CHECK_URL": (
+            "https://mooc1-3.chaoxing.com/mooc-ans/mycourse/studentstudy?"
+            f"chapterId={cfg.get('checkChapterId') or ''}"
+            f"&courseId={cfg.get('courseId') or ''}"
+            f"&clazzid={cfg.get('clazzid') or ''}"
+            f"&enc={cfg.get('enc') or ''}"
+        ),
+        "PYTHONIOENCODING": "utf-8",
+    })
+    return env
+
+
+# ---------------------------------------------------------------- 运行能力
+
+
+def self_base_cmd():
+    if FROZEN:
+        return [sys.executable]
+    return [sys.executable, os.path.abspath(__file__)]
+
+
+def cdp_up(port, timeout=2.5):
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout).read()
+        return True
+    except Exception:
+        return False
+
+
+def launch_browser(cfg):
+    """启动专用 Edge（独立 profile），返回提示文本。"""
+    profile = os.path.join(cfg["workdir"], "edge-profile")
+    os.makedirs(profile, exist_ok=True)
+    args = [
+        cfg["edgePath"],
+        f"--user-data-dir={profile}",
+        f"--remote-debugging-port={cfg['cdpPort']}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        cfg.get("loginUrl") or DEFAULTS["loginUrl"],
+    ]
+    try:
+        subprocess.Popen(args, close_fds=True)
+    except Exception as e:
+        return False, f"启动失败：{e}\n请检查 Edge 路径是否正确。"
+    for _ in range(40):
+        time.sleep(0.8)
+        if cdp_up(cfg["cdpPort"], 1.0):
+            return True, f"浏览器已就绪（调试端口 {cfg['cdpPort']}）。如果窗口停在登录页，请用手机学习通扫码。"
+    return False, "浏览器已启动，但调试端口没通：检查 9222 是否被占用。"
+
+
+def read_state(workdir):
+    try:
+        with open(os.path.join(workdir, "state.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def tail_log(workdir, n=40):
+    try:
+        with open(os.path.join(workdir, "run.log"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        return "\n".join(lines[-n:])
+    except Exception:
+        return "（还没有日志）"
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 子进程模式（打包后复用同一个 exe）
+
+
+def child_mode():
+    args = sys.argv[1:]
+    if not args:
+        return False
+    mode = args[0]
+    try:
+        if mode == "--run-watch":
+            phase = args[1] if len(args) > 1 else "required"
+            hours = float(args[2]) if len(args) > 2 else 20.0
+            import watch_core
+            watch_core.run(phase=phase, max_hours=hours)
+            return True
+        if mode == "--check-login":
+            import check_login_state
+            code = check_login_state.main()
+            print("RESULT_CODE", code)
+            return True
+        if mode == "--init-course":
+            import init_course
+            code = init_course.main()
+            print("RESULT_CODE", code)
+            return True
+    except Exception:
+        traceback.print_exc()
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- GUI
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self._prepare_workdir()
+        self.proc = None
+        self.msgq = queue.Queue()
+        self._build()
+        self._tick_status()
+        self._tick_msgq()
+
+    def _prepare_workdir(self):
+        """确保工作目录存在，并把随包的默认章节数据放进去（首次使用）。"""
+        try:
+            wd = self.cfg.get("workdir") or os.path.join(CONFIG_DIR, "work")
+            os.makedirs(wd, exist_ok=True)
+            ch = os.path.join(wd, "chapters_raw.json")
+            bundled = os.path.join(RES_DIR, "chapters_raw.json")
+            if not os.path.exists(ch) and os.path.exists(bundled):
+                import shutil
+                shutil.copyfile(bundled, ch)
+        except Exception:
+            pass
+
+    # ---- UI
+    def _build(self):
+        root = self.root
+        root.title("学习通刷课助手 v1.0")
+        root.geometry("940x680")
+        try:
+            root.iconbitmap(default="")
+        except Exception:
+            pass
+
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.nb = nb
+
+        # Tab1 刷课
+        t1 = ttk.Frame(nb)
+        nb.add(t1, text=" 刷课 ")
+        bar = ttk.Frame(t1)
+        bar.pack(fill="x", padx=8, pady=8)
+        ttk.Label(bar, text="刷哪部分：").pack(side="left")
+        self.phase = ttk.Combobox(bar, values=["必修", "选修", "全部"], state="readonly", width=8)
+        self.phase.set("必修")
+        self.phase.pack(side="left", padx=(0, 12))
+        ttk.Label(bar, text="最长运行（小时）：").pack(side="left")
+        self.hours = ttk.Spinbox(bar, from_=1, to=48, width=6)
+        self.hours.set(20)
+        self.hours.pack(side="left", padx=(0, 16))
+        self.btn_start = ttk.Button(bar, text="▶ 开始刷课", command=self.on_start)
+        self.btn_start.pack(side="left", padx=4)
+        self.btn_stop = ttk.Button(bar, text="■ 停止", command=self.on_stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=4)
+
+        stat = ttk.LabelFrame(t1, text="运行状态")
+        stat.pack(fill="x", padx=8, pady=(0, 8))
+        self.lb_proc = ttk.Label(stat, text="进程：未运行")
+        self.lb_proc.pack(anchor="w", padx=10, pady=2)
+        self.lb_prog = ttk.Label(stat, text="已完成章节：-")
+        self.lb_prog.pack(anchor="w", padx=10, pady=2)
+        self.lb_cur = ttk.Label(stat, text="当前：-")
+        self.lb_cur.pack(anchor="w", padx=10, pady=2)
+
+        ttk.Label(t1, text="最近日志：").pack(anchor="w", padx=10)
+        self.logview = scrolledtext.ScrolledText(t1, height=16, state="disabled", font=("Consolas", 9))
+        self.logview.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # Tab2 登录 / 课程
+        t2 = ttk.Frame(nb)
+        nb.add(t2, text=" 登录与课程 ")
+        ttk.Label(t2, text="第一次使用按顺序做这三步：", font=("", 10, "bold")).pack(anchor="w", padx=12, pady=(12, 4))
+        ttk.Label(t2, text="1) 启动专用浏览器 → 在窗口里用手机「学习通 App」扫码登录\n"
+                          "2) 点「检查登录」确认 OK\n"
+                          "3) 换课程时先点「抓取课程章节」，再回「刷课」页开始",
+                  justify="left").pack(anchor="w", padx=12)
+        row = ttk.Frame(t2)
+        row.pack(fill="x", padx=12, pady=14)
+        self.btn_browser = ttk.Button(row, text="① 启动专用浏览器", command=self.on_browser)
+        self.btn_browser.pack(side="left", padx=(0, 10))
+        self.btn_login = ttk.Button(row, text="② 检查登录", command=self.on_check_login)
+        self.btn_login.pack(side="left", padx=(0, 10))
+        self.btn_init = ttk.Button(row, text="③ 抓取课程章节", command=self.on_init_course)
+        self.btn_init.pack(side="left")
+        self.lb_login = ttk.Label(t2, text="登录状态：未知", font=("", 10))
+        self.lb_login.pack(anchor="w", padx=12, pady=6)
+        self.t2out = scrolledtext.ScrolledText(t2, height=14, state="disabled", font=("Consolas", 9))
+        self.t2out.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+
+        # Tab3 设置
+        t3 = ttk.Frame(nb)
+        nb.add(t3, text=" 设置 ")
+        self.vars = {}
+        fields = [
+            ("workdir", "工作目录"),
+            ("edgePath", "Edge 路径"),
+            ("cdpPort", "调试端口"),
+            ("courseId", "课程ID"),
+            ("clazzid", "班级ID"),
+            ("enc", "enc"),
+            ("cpi", "cpi"),
+            ("checkChapterId", "任一可打开章节的 chapterId"),
+            ("courseHomeUrl", "课程主页 URL"),
+            ("llmBase", "LLM 接口"),
+            ("llmModel", "LLM 模型"),
+            ("llmKey", "LLM Key"),
+        ]
+        for i, (k, label) in enumerate(fields):
+            ttk.Label(t3, text=label + "：").grid(row=i, column=0, sticky="e", padx=8, pady=3)
+            v = tk.StringVar(value=str(self.cfg.get(k, "")))
+            self.vars[k] = v
+            ent = ttk.Entry(t3, textvariable=v, width=72)
+            ent.grid(row=i, column=1, sticky="we", padx=8, pady=3)
+            if k in ("workdir", "edgePath"):
+                ttk.Button(t3, text="浏览…", width=7,
+                           command=lambda kk=k: self._pick_path(kk)).grid(row=i, column=2, padx=4)
+        t3.columnconfigure(1, weight=1)
+        srow = ttk.Frame(t3)
+        srow.grid(row=len(fields), column=0, columnspan=3, sticky="w", padx=8, pady=12)
+        ttk.Button(srow, text="保存设置", command=self.on_save).pack(side="left", padx=(0, 10))
+        ttk.Button(srow, text="打开工作目录", command=self.on_open_workdir).pack(side="left", padx=(0, 10))
+        ttk.Button(srow, text="打开日志", command=self.on_open_log).pack(side="left")
+
+        # Tab4 完整日志
+        t4 = ttk.Frame(nb)
+        nb.add(t4, text=" 完整日志 ")
+        top = ttk.Frame(t4)
+        top.pack(fill="x", padx=8, pady=6)
+        self.auto_refresh = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="自动刷新", variable=self.auto_refresh).pack(side="left")
+        ttk.Button(top, text="刷新", command=self.refresh_full_log).pack(side="left", padx=8)
+        self.full_log = scrolledtext.ScrolledText(t4, state="disabled", font=("Consolas", 9))
+        self.full_log.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        # 状态栏
+        self.status = tk.StringVar(value="就绪")
+        ttk.Label(root, textvariable=self.status, relief="sunken", anchor="w").pack(fill="x", side="bottom")
+
+    # ---- helpers
+    def _pick_path(self, key):
+        from tkinter import filedialog
+        if key == "workdir":
+            p = filedialog.askdirectory(initialdir=self.vars[key].get() or os.path.expanduser("~"))
+        else:
+            p = filedialog.askopenfilename(filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if p:
+            self.vars[key].set(p)
+
+    def _cfg_from_ui(self):
+        cfg = dict(self.cfg)
+        for k, v in self.vars.items():
+            cfg[k] = v.get().strip()
+        try:
+            cfg["cdpPort"] = int(cfg["cdpPort"] or 9222)
+        except Exception:
+            cfg["cdpPort"] = 9222
+        return cfg
+
+    def on_save(self):
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        self.status.set("设置已保存：" + CONFIG_PATH)
+
+    def on_open_workdir(self):
+        wd = self.vars["workdir"].get().strip()
+        os.makedirs(wd, exist_ok=True)
+        os.startfile(wd)
+
+    def on_open_log(self):
+        p = os.path.join(self.vars["workdir"].get().strip(), "run.log")
+        if os.path.exists(p):
+            os.startfile(p)
+        else:
+            messagebox.showinfo("提示", "还没有日志文件")
+
+    def _emit(self, text):
+        self.msgq.put(text)
+
+    def _set_out(self, widget, text, append=True):
+        widget.configure(state="normal")
+        if not append:
+            widget.delete("1.0", "end")
+        widget.insert("end", text + "\n")
+        widget.see("end")
+        widget.configure(state="disabled")
+
+    # ---- 操作
+    def on_browser(self):
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        self.status.set("正在启动专用浏览器…")
+
+        def work():
+            ok, msg = launch_browser(self.cfg)
+            self._emit(("t2", msg))
+            self._emit(("status", msg.split("\n")[0]))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_check_login(self):
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        self.lb_login.configure(text="登录状态：检查中…")
+        self.status.set("正在检查登录…")
+
+        def work():
+            try:
+                p = subprocess.run(self_base_cmd() + ["--check-login"], env=script_env(self.cfg),
+                                   capture_output=True, text=True, timeout=120)
+                out = (p.stdout or "") + (p.stderr or "")
+                if "OK|" in out:
+                    self._emit(("login", "登录状态：✅ 已登录"))
+                elif "NEED_LOGIN" in out:
+                    self._emit(("login", "登录状态：❌ 未登录（请在专用浏览器里扫码）"))
+                else:
+                    self._emit(("login", "登录状态：⚠ 检查失败，看下方输出"))
+                self._emit(("t2", out.strip()[-1200:]))
+            except Exception as e:
+                self._emit(("login", f"登录状态：检查出错 {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_init_course(self):
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        self.status.set("正在抓取课程章节…")
+
+        def work():
+            try:
+                os.makedirs(self.cfg["workdir"], exist_ok=True)
+                p = subprocess.run(self_base_cmd() + ["--init-course"], env=script_env(self.cfg),
+                                   capture_output=True, text=True, timeout=180)
+                out = ((p.stdout or "") + (p.stderr or "")).strip()
+                self._emit(("t2", out[-1500:]))
+                self._emit(("status", "章节抓取完成" if "OK " in out else "章节抓取失败"))
+            except Exception as e:
+                self._emit(("t2", f"出错：{e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_start(self):
+        self.cfg = self._cfg_from_ui()
+        save_config(self.cfg)
+        wd = self.cfg["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        if not os.path.exists(os.path.join(wd, "chapters_raw.json")):
+            if not messagebox.askyesno("缺少章节数据", "工作目录里没有 chapters_raw.json。\n先抓取课程章节吗？"):
+                return
+            self.on_init_course()
+            return
+        if not cdp_up(self.cfg["cdpPort"]):
+            messagebox.showwarning("浏览器未就绪", "专用浏览器没在运行，请先到「登录与课程」页启动。")
+            return
+        phase_map = {"必修": "required", "选修": "elective", "全部": "both"}
+        phase = phase_map.get(self.phase.get(), "required")
+        try:
+            hours = float(self.hours.get())
+        except Exception:
+            hours = 20.0
+        env = script_env(self.cfg)
+        # 清空旧日志，便于阅读
+        try:
+            open(os.path.join(wd, "run.log"), "w", encoding="utf-8").close()
+        except Exception:
+            pass
+        try:
+            self.proc = subprocess.Popen(self_base_cmd() + ["--run-watch", phase, str(hours)],
+                                         env=env, cwd=wd,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            messagebox.showerror("启动失败", str(e))
+            return
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.status.set(f"刷课已启动（pid {self.proc.pid}）")
+        self.nb.select(0)
+
+    def on_stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                               capture_output=True, text=True)
+            except Exception:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+        self.status.set("已停止")
+
+    # ---- 定时刷新
+    def _tick_status(self):
+        try:
+            wd = self.vars["workdir"].get().strip() or self.cfg["workdir"]
+            alive = self.proc is not None and self.proc.poll() is None
+            if alive:
+                self.lb_proc.configure(text="进程：运行中（pid %s）" % self.proc.pid)
+            else:
+                self.lb_proc.configure(text="进程：未运行")
+            st = read_state(wd)
+            req = len(st.get("required_done") or [])
+            ele = len(st.get("elective_done") or [])
+            fail = len(st.get("failed") or [])
+            self.lb_prog.configure(text=f"已完成章节：必修 {req} / 选修 {ele} / 失败 {fail}")
+            tail = tail_log(wd, 200)
+            lines = [x for x in tail.splitlines() if x.strip()]
+            cur = ""
+            for line in reversed(lines):
+                if "开始：" in line or "探测：" in line or "完成：" in line:
+                    cur = line
+                    break
+            self.lb_cur.configure(text="当前：" + (cur[:90] if cur else "-"))
+            if not alive and self.proc is not None:
+                self.btn_start.configure(state="normal")
+                self.btn_stop.configure(state="disabled")
+            self._set_out(self.logview, "\n".join(lines[-18:]), append=False)
+        except Exception:
+            pass
+        self.root.after(2000, self._tick_status)
+
+    def _tick_msgq(self):
+        try:
+            while True:
+                kind, text = self.msgq.get_nowait()
+                if kind == "t2":
+                    self._set_out(self.t2out, text)
+                elif kind == "login":
+                    self.lb_login.configure(text=text)
+                elif kind == "status":
+                    self.status.set(text)
+        except queue.Empty:
+            pass
+        self.root.after(200, self._tick_msgq)
+
+    def refresh_full_log(self):
+        wd = self.vars["workdir"].get().strip() or self.cfg["workdir"]
+        text = ""
+        try:
+            with open(os.path.join(wd, "run.log"), encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            text = "（还没有日志）"
+        self._set_out(self.full_log, text[-20000:], append=False)
+
+
+def main():
+    if child_mode():
+        return
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("vista")
+    except Exception:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

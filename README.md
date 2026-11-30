@@ -1,0 +1,69 @@
+# cx-course-helper
+
+> 学习通（超星）网课辅助工具，**独立桌面应用**：双击 exe 即用，不需要 Python、不需要 DeepSeek Harness。
+>
+> 自动播视频（分段视频播到真正结束）、自动答**视频中途弹题**、自动做**章节测验**
+> （截图 OCR + 大模型作答 + 按 ✓/✗ 改答案重提）、「章节未开放」自动等待重试。
+
+> ⚠️ **免责声明**：本项目仅用于**个人学习流程的自动化辅助**。使用者应自行遵守学习通/学校的
+> 用户协议与学术规范；公开课平台通常禁止自动化刷课，使用本项目可能导致**学习记录被判无效或
+> 账号受限**，风险由使用者自负。作者不提供、不内置任何课程内容，不对使用后果承担责任。
+> 请勿用于代刷、买卖学分等违规用途。
+
+---
+
+## 功能
+
+- 独立 Edge 浏览器（专用 profile + CDP 调试端口），手机学习通扫码登录
+- 一键抓取课程章节树
+- 后台刷课：视频 → 视频弹题 → 章节测验 → 下一节
+- 章节锁定自动探测（每 3 分钟）
+- 进度/日志实时显示，可随时停止
+- 可视化设置：课程参数、Edge 路径、LLM Key、工作目录
+
+## 使用
+
+1. 下载/构建 `CXHelper.exe`，双击打开
+2. 「登录与课程」页 → ① 启动专用浏览器 → 手机学习通扫码 → ② 检查登录
+3. 换课程先 ③ 抓取课程章节；然后回「刷课」页点「开始刷课」
+4. 到「设置」页按自己的课程填 `courseId / clazzid / enc / cpi / checkChapterId / 课程主页 URL`
+   （从浏览器里课程页地址栏抄；`checkChapterId` 随便点开一节，地址里 `chapterId=` 后面那串）
+
+## 构建 exe
+
+```powershell
+pip install pyinstaller
+.\build.ps1
+# 产物 dist\CXHelper.exe（约 12 MB，自带 Python 运行时）
+```
+
+## 结构
+
+```
+app.py               # tkinter GUI：设置/登录/刷课/日志，子进程模式复用同一个 exe
+watch_core.py        # 刷课主循环（视频/弹题/测验/锁定等待，可停止）
+quiz_web.py          # 章节测验：截图 OCR、字体加密、选项 DOM 点击
+quiz_smart.py        # 测验自纠错：按 ✓/✗ 改错题、多选题候选组合
+videoquiz.py         # 视频中途弹题作答
+cdp.py / minws.py    # CDP 客户端 + 内置极简 WebSocket（免第三方依赖）
+llm.py               # 大模型接口（OpenAI 兼容，默认 DeepSeek）
+check_login_state.py # 登录态检查
+init_course.py       # 抓课程章节树
+ocr.ps1              # Windows WinRT OCR
+build.ps1            # PyInstaller 打包脚本
+```
+
+## 注意事项
+
+- 专用浏览器窗口不能关：登录态是会话级 cookie，关了要重新扫码
+- 断电/重启后需要重新扫码
+- 章节是否开放由课程设置决定，工具只能等待
+- 建议刷课时手机端退出该课程，避免被判「多终端异常学习」
+
+## 依赖
+
+- Windows 10/11（OCR 用系统 WinRT 中文 OCR）
+- Microsoft Edge
+- 大模型 API Key（OpenAI 兼容接口；默认 DeepSeek，也可填其它兼容网关）
+
+MIT License.

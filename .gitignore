@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+config.json
+*.log
+state.json
+shots/
+edge-profile/
+.DS_Store

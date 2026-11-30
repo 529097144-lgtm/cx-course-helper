@@ -1,0 +1,50 @@
+# -*- coding: utf-8 -*-
+"""从已登录的浏览器里抓课程章节树，生成 chapters_raw.json（首次使用/换课时运行）。"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cdp
+
+WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
+HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
+
+
+def main():
+    if not HOME_URL:
+        print("NEED_CONFIG")
+        return 4
+    pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
+    if not pages:
+        print("NO_PAGE")
+        return 1
+    p = cdp.Page(target=pages[0])
+    p.navigate(HOME_URL, wait=8)
+    data = p.eval(r"""
+    (() => {
+      const tree = document.getElementById('coursetree');
+      if (!tree) return null;
+      const out = [];
+      tree.querySelectorAll('h4,h5').forEach(function(el){
+        const id = (el.id||'').replace(/^cur/, '');
+        if (!/^\d+$/.test(id)) return;
+        out.push({chapterId: id, text: (el.innerText||'').replace(/\s+/g,' ').trim(), tag: el.tagName});
+      });
+      return out;
+    })()
+    """)
+    if not data:
+        print("NO_TREE")
+        return 2
+    os.makedirs(WORK, exist_ok=True)
+    path = os.path.join(WORK, "chapters_raw.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    print(f"OK {len(data)} -> {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
