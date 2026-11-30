@@ -55,18 +55,40 @@ def log(msg):
             pass
 
 
+def _empty_state():
+    return {"required_done": [], "elective_done": [], "failed": [],
+            "pending_verify": [], "empty": [], "taskpoints": 0}
+
+
 def load_state():
+    """读进度；文件损坏时备份为 .corrupt 并返回空进度（不让损坏文件被当成空进度静默覆盖）。"""
+    st = _empty_state()
     if os.path.exists(STATE):
         try:
-            return json.loads(open(STATE, encoding="utf-8").read())
+            with open(STATE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                st.update(data)
+            for k in ("required_done", "elective_done", "failed", "pending_verify", "empty"):
+                st.setdefault(k, [])
+            return st
         except Exception:
-            pass
-    return {"required_done": [], "elective_done": [], "failed": [], "taskpoints": 0}
+            try:
+                os.replace(STATE, STATE + ".corrupt")
+                log("进度文件损坏，已备份为 state.json.corrupt，按空进度继续")
+            except Exception:
+                pass
+    return st
 
 
 def save_state(st):
-    with open(STATE, "w", encoding="utf-8") as f:
+    """原子写：先写临时文件再替换，避免写一半断电留下坏文件。"""
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
 
 
 def chapter_url(chid):
@@ -325,7 +347,15 @@ def do_quiz(page, tag=""):
 
 
 def handle_chapter(page, chid, title, tag=""):
-    """返回 (ok, info)。ok = 该章任务点全部完成。"""
+    """处理一章。返回 (status, info)。
+
+    status:
+      done    任务点已确认完成（可以写进度）
+      locked  章节未开放（等解锁）
+      empty   页面/任务点不存在（父章节等，记下后不再反复尝试）
+      failed  明确失败
+      unknown 结果无法确认（不写进度，下次再试）
+    """
     page.send("Page.bringToFront")
     time.sleep(2)
     page.navigate(chapter_url(chid), wait=5.5)
@@ -344,14 +374,15 @@ def handle_chapter(page, chid, title, tag=""):
         time.sleep(3)
         st = wait_page_ready(page, timeout=20)
     if not st:
-        return False, "page not ready"
+        return "empty", "page not ready"
     time.sleep(1.0)
     tabs = page.eval(JS_TABS)
     log(f"{tag} 章节 {title} 任务点标签: {[t['text'] for t in tabs]}")
     if not tabs:
-        return False, "no tabs"
+        return "empty", "no tabs"
     total_dur = 0.0
     results = []
+    problems = []
     for tb in tabs:
         name = tb["text"]
         open_tab(page, tb["i"])
@@ -359,11 +390,14 @@ def handle_chapter(page, chid, title, tag=""):
         st = wait_page_ready(page, timeout=25)
         if not st:
             results.append((name, "page not ready"))
+            problems.append(f"{name}:页面未就绪")
             continue
         if count_videos(page) > 0:
             durs = watch_videos(page, tag=f"{tag}/{name}")
             total_dur += sum(durs)
             results.append((name, f"video x{len(durs)} {int(sum(durs))}s"))
+            if not durs:
+                problems.append(f"{name}:视频未确认播完")
             dismiss_dialogs(page)
             time.sleep(1.0)
         else:
@@ -372,9 +406,10 @@ def handle_chapter(page, chid, title, tag=""):
               return l1 && l1.contentDocument ? (l1.contentDocument.body.innerText||'').slice(0,60) : ''; })()
             """)
             results.append((name, f"no video: {txt[:30]}"))
-    # 测验 tab 里回答
     quiz_ok, quiz_score, quiz_note = None, None, ""
+    quiz_status = "none"
     if any("测验" in t["text"] for t in tabs):
+        quiz_status = "failed"
         for attempt in range(3):
             for tb in tabs:
                 if "测验" in tb["text"]:
@@ -382,14 +417,21 @@ def handle_chapter(page, chid, title, tag=""):
                     time.sleep(2.0)
                     break
             dismiss_dialogs(page)
-            quiz_ok, quiz_score, quiz_note = quiz_smart.do_quiz_smart(page, tag=f"{tag}/q{attempt+1}", max_attempts=14, log=log)
+            quiz_ok, quiz_score, quiz_note = quiz_smart.do_quiz_smart(
+                page, tag=f"{tag}/q{attempt+1}", max_attempts=14, log=log)
             results.append(("测验", f"try{attempt+1} ok={quiz_ok} score={quiz_score} {quiz_note[:50]}"))
             if quiz_ok and (quiz_score is None or quiz_score >= 60):
+                quiz_status = "done"
                 break
             log(f"{tag} 测验未通过（score={quiz_score}），重做")
             time.sleep(2)
-    ok = (quiz_ok is not False)
-    return ok, {"results": results, "duration": total_dur, "quiz_score": quiz_score}
+        if quiz_status != "done":
+            problems.append(f"测验未确认通过（score={quiz_score}）")
+    info = {"results": results, "duration": total_dur,
+            "quiz_score": quiz_score, "quiz_status": quiz_status, "problems": problems}
+    if problems:
+        return "unknown", info
+    return "done", info
 
 
 def run(phase="required", max_hours=20, start_index=0, log_fn=None):
@@ -400,6 +442,9 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
     os.makedirs(SHOTS, exist_ok=True)
     log(f"工作目录：{WORK}")
     chapters = json.loads(open(os.path.join(WORK, "chapters_raw.json"), encoding="utf-8").read())
+    if not chapters:
+        log("章节数据为空：请先在「登录与课程」页点「③ 抓取课程章节」")
+        return
     # 去重、按顺序
     seen = set()
     chs = []
@@ -410,11 +455,12 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         chs.append(c)
     for c in chs:
         t = c["text"]
-        m = re.search(r"(\d+(?:\.\d+)+)", t)
+        m = re.search(r"(\d+(?:\.\d+)*)", t)
         c["no"] = m.group(1) if m else ""
         parts = c["no"].split(".") if c["no"] else []
         c["kind"] = "other"
-        if len(parts) >= 3:
+        # 两级编号也可能是真章节（不同课程层级不同），只要带编号且以 1/2 开头就先纳入
+        if len(parts) >= 2:
             if parts[0] == "1":
                 c["kind"] = "required"
             elif parts[0] == "2":
@@ -425,13 +471,18 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
 
     st = load_state()
     done = set(st["required_done"]) | set(st["elective_done"])
+    empty = set(st.get("empty") or [])
     todo = []
     if args.phase in ("required", "both"):
-        todo += [c for c in required if c["chapterId"] not in done]
+        todo += [c for c in required if c["chapterId"] not in done and c["chapterId"] not in empty]
     if args.phase in ("elective", "both"):
-        # 选修只需要 17 个任务点，约 9 章；留余量取 12 章
-        todo += [c for c in elective if c["chapterId"] not in done][:10]
+        elect = [c for c in elective if c["chapterId"] not in done and c["chapterId"] not in empty]
+        # 「只刷选修」时按需求只取前 10 章；「全部」时不截断
+        todo += elect[:10] if args.phase == "elective" else elect
     log(f"待处理章节 {len(todo)} 个")
+    if not todo:
+        log("没有需要处理的章节（可能已全部完成或章节数据不对）")
+        return
 
     # 选一个专用标签页（优先已有 studentstudy/studentcourse 页）
     page = None
@@ -449,6 +500,30 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         raise SystemExit("no page target")
     log("专用标签页: " + str(page.target.get("id")) + " url=" + str(page.target.get("url"))[:80])
 
+    def _mark_done(c):
+        key = "required_done" if c["kind"] == "required" else "elective_done"
+        cur = load_state()
+        if c["chapterId"] not in cur[key]:
+            cur[key].append(c["chapterId"])
+        cur["pending_verify"] = [x for x in (cur.get("pending_verify") or [])
+                                 if x.get("chapterId") != c["chapterId"]]
+        if c["chapterId"] in (cur.get("locked") or []):
+            cur["locked"].remove(c["chapterId"])
+        cur["taskpoints"] = len(cur["required_done"]) + len(cur["elective_done"])
+        save_state(cur)
+        return cur
+
+    def _mark_pending(c, status, info):
+        cur = load_state()
+        cur.setdefault("pending_verify", [])
+        cur["pending_verify"] = [x for x in cur["pending_verify"] if x.get("chapterId") != c["chapterId"]]
+        cur["pending_verify"].append({
+            "chapterId": c["chapterId"], "text": c["text"], "status": status,
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "info": json.dumps(info, ensure_ascii=False)[:300] if not isinstance(info, str) else info[:300],
+        })
+        save_state(cur)
+
     log("开始刷课")
     start = time.time()
     for i, c in enumerate(todo):
@@ -461,31 +536,34 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
         tag = f"[{i+1}/{len(todo)} {c['no']}]"
         log(f"{tag} 开始：{c['text']}")
         try:
-            ok, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+            status, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
         except Exception as e:
             log(f"{tag} 异常：{e!r}")
             with open(os.path.join(WORK, "crash.log"), "a", encoding="utf-8") as f:
                 f.write(f"{tag} {traceback.format_exc()}\n")
-            ok, info = False, "exception"
-        if ok == "locked":
-            st.setdefault("locked", [])
-            if c["chapterId"] not in st["locked"]:
-                st["locked"].append(c["chapterId"])
+            status, info = "failed", "exception"
+        if status == "locked":
+            cur = load_state()
+            cur.setdefault("locked", [])
+            if c["chapterId"] not in cur["locked"]:
+                cur["locked"].append(c["chapterId"])
+            save_state(cur)
             log(f"{tag} 已加入待重试（锁定），本轮先停，转入等待循环")
-            save_state(st)
             break
-        if ok:
-            key = "required_done" if c["kind"] == "required" else "elective_done"
-            if c["chapterId"] not in st[key]:
-                st[key].append(c["chapterId"])
-            st["taskpoints"] = len(st["required_done"]) + len(st["elective_done"])
+        if status == "done":
+            cur = _mark_done(c)
             log(f"{tag} 完成：{json.dumps(info, ensure_ascii=False)[:200]}")
+        elif status == "empty":
+            cur = load_state()
+            cur.setdefault("empty", [])
+            if c["chapterId"] not in cur["empty"]:
+                cur["empty"].append(c["chapterId"])
+            save_state(cur)
+            log(f"{tag} 无任务点内容（父章节/空页），记下跳过")
         else:
-            st["failed"].append({"chapterId": c["chapterId"], "text": c["text"],
-                                 "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "info": str(info)[:200]})
-            log(f"{tag} 失败：{str(info)[:200]}")
-        save_state(st)
-        # 慢速模式：章节之间多等一会，模拟真人节奏，避免触发平台限流
+            _mark_pending(c, status, info)
+            log(f"{tag} {status}（未确认完成，未写入进度）：{str(info)[:200]}")
+        save_state(load_state())
         gap = 30
         log(f"{tag} 等待 {gap}s 再进入下一节")
         time.sleep(gap)
@@ -496,33 +574,37 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None):
             return
         st = load_state()
         done_ids = set(st["required_done"]) | set(st["elective_done"])
-        pending = [c for c in todo if c["chapterId"] not in done_ids]
+        empty_ids = set(st.get("empty") or [])
+        pending = [c for c in todo if c["chapterId"] not in done_ids and c["chapterId"] not in empty_ids]
         if not pending:
             break
         c = pending[0]
         tag = f"[wait {c['no']}]"
         log(f"{tag} 探测：{c['text']}")
         try:
-            ok, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
+            status, info = handle_chapter(page, c["chapterId"], c["text"], tag=tag)
         except Exception as e:
             log(f"{tag} 异常：{e!r}")
             time.sleep(120)
             continue
-        if ok == "locked":
+        if status == "locked":
             log(f"{tag} 未开放，3 分钟后再试")
             time.sleep(180)
             continue
-        st = load_state()
-        if ok:
-            key = "required_done" if c["kind"] == "required" else "elective_done"
-            if c["chapterId"] not in st[key]:
-                st[key].append(c["chapterId"])
-            if c["chapterId"] in st.get("locked", []):
-                st["locked"].remove(c["chapterId"])
-            save_state(st)
-            log(f"{tag} 完成（累计必修 {len(st['required_done'])} 节）")
+        if status == "empty":
+            cur = load_state()
+            cur.setdefault("empty", [])
+            if c["chapterId"] not in cur["empty"]:
+                cur["empty"].append(c["chapterId"])
+            save_state(cur)
+            log(f"{tag} 无任务点内容，跳过")
+            continue
+        if status == "done":
+            cur = _mark_done(c)
+            log(f"{tag} 完成（累计必修 {len(cur['required_done'])} 节）")
         else:
-            log(f"{tag} 失败：{str(info)[:120]}，等 2 分钟再试")
+            _mark_pending(c, status, info)
+            log(f"{tag} {status}（未确认完成）：{str(info)[:120]}，等 2 分钟再试")
             time.sleep(120)
     log("本轮结束")
 

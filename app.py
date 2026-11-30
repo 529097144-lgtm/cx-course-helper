@@ -10,6 +10,9 @@
 
 依赖：仅标准库 + 本目录的 watch_core.py 等模块（打包后全部内置）。
 """
+import base64
+import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import queue
@@ -33,18 +36,70 @@ DEFAULTS = {
     "workdir": os.path.join(CONFIG_DIR, "work"),
     "edgePath": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     "cdpPort": 9222,
-    # 课程参数留空：首次使用请到「设置」页按自己的课程填写（见 README「配置」）
+    # 课程参数留空：首次使用请到「设置」页按自己的课程填写
     "courseId": "",
     "clazzid": "",
     "enc": "",
     "cpi": "",
     "checkChapterId": "",
     "courseHomeUrl": "",
+                      "&cpi=598302952&clazzid=158221760&enc=f24762be5aebe6c69264cf44737f0ab2"),
     "loginUrl": "https://passport2.chaoxing.com/login",
     "llmBase": "https://api.deepseek.com/v1",
     "llmModel": "deepseek-chat",
     "llmKey": "",
 }
+
+
+# ---------------------------------------------------------------- 密钥加密（Windows DPAPI）
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _blob(data):
+    buf = ctypes.create_string_buffer(data, len(data))
+    return _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+
+def dpapi_encrypt(text):
+    """用当前 Windows 用户的 DPAPI 加密，返回 dpapi:base64；失败则原样返回。"""
+    if not text:
+        return ""
+    try:
+        data = text.encode("utf-8")
+        bin_blob, _keep = _blob(data)
+        out = _DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(bin_blob), None, None, None, None, 0x1, ctypes.byref(out)):
+            return text
+        try:
+            enc = ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out.pbData)
+        return "dpapi:" + base64.b64encode(enc).decode()
+    except Exception:
+        return text
+
+
+def dpapi_decrypt(text):
+    if not text:
+        return ""
+    if not str(text).startswith("dpapi:"):
+        return text
+    try:
+        raw = base64.b64decode(str(text)[6:])
+        bin_blob, _keep = _blob(raw)
+        out = _DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(bin_blob), None, None, None, None, 0x1, ctypes.byref(out)):
+            return ""
+        try:
+            dec = ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out.pbData)
+        return dec.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
 
 # ---------------------------------------------------------------- 配置
 
@@ -56,6 +111,7 @@ def load_config():
             data = json.load(f)
         if isinstance(data, dict):
             cfg.update({k: v for k, v in data.items() if v is not None})
+            cfg["llmKey"] = dpapi_decrypt(cfg.get("llmKey") or "")
     except Exception:
         pass
     return cfg
@@ -63,8 +119,14 @@ def load_config():
 
 def save_config(cfg):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    out = dict(cfg)
+    out["llmKey"] = dpapi_encrypt(str(cfg.get("llmKey") or ""))
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, CONFIG_PATH)
 
 
 def script_env(cfg):
@@ -306,7 +368,8 @@ class App:
             ttk.Label(t3, text=label + "：").grid(row=i, column=0, sticky="e", padx=8, pady=3)
             v = tk.StringVar(value=str(self.cfg.get(k, "")))
             self.vars[k] = v
-            ent = ttk.Entry(t3, textvariable=v, width=72)
+            ent = ttk.Entry(t3, textvariable=v, width=72,
+                            show="\u2022" if k == "llmKey" else "")
             ent.grid(row=i, column=1, sticky="we", padx=8, pady=3)
             if k in ("workdir", "edgePath"):
                 ttk.Button(t3, text="浏览…", width=7,
@@ -437,8 +500,19 @@ class App:
         save_config(self.cfg)
         wd = self.cfg["workdir"]
         os.makedirs(wd, exist_ok=True)
-        if not os.path.exists(os.path.join(wd, "chapters_raw.json")):
-            if not messagebox.askyesno("缺少章节数据", "工作目录里没有 chapters_raw.json。\n先抓取课程章节吗？"):
+        ch_path = os.path.join(wd, "chapters_raw.json")
+        ch_list = None
+        if os.path.exists(ch_path):
+            try:
+                with open(ch_path, encoding="utf-8") as f:
+                    ch_list = json.load(f)
+            except Exception:
+                ch_list = None
+        if not ch_list:
+            if not messagebox.askyesno(
+                    "没有章节数据",
+                    "工作目录里还没有可用的章节数据（chapters_raw.json 不存在或为空）。\n"
+                    "先启动浏览器登录，然后点「③ 抓取课程章节」。\n\n现在就去抓取吗？"):
                 return
             self.on_init_course()
             return
@@ -470,16 +544,27 @@ class App:
         self.nb.select(0)
 
     def on_stop(self):
-        if self.proc and self.proc.poll() is None:
-            try:
-                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
-                               capture_output=True, text=True)
-            except Exception:
-                try:
-                    self.proc.terminate()
-                except Exception:
-                    pass
-        self.status.set("已停止")
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            self.status.set("当前没有在运行的刷课进程")
+            return
+        pid = proc.pid
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, text=True, timeout=20)
+        except Exception as e:
+            self.status.set(f"停止命令执行失败：{e}")
+        for _ in range(20):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.25)
+        if proc.poll() is None:
+            self.status.set(f"⚠ 进程 {pid} 仍未退出，请手动结束")
+            messagebox.showwarning("停止失败", f"进程 {pid} 没有退出，请在任务管理器里结束，或重试。")
+            return
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.status.set("已停止（进程已退出）")
 
     # ---- 定时刷新
     def _tick_status(self):
@@ -494,7 +579,9 @@ class App:
             req = len(st.get("required_done") or [])
             ele = len(st.get("elective_done") or [])
             fail = len(st.get("failed") or [])
-            self.lb_prog.configure(text=f"已完成章节：必修 {req} / 选修 {ele} / 失败 {fail}")
+            pend = len(st.get("pending_verify") or [])
+            self.lb_prog.configure(
+                text=f"已完成章节：必修 {req} / 选修 {ele} / 未确认 {pend} / 失败 {fail}")
             tail = tail_log(wd, 200)
             lines = [x for x in tail.splitlines() if x.strip()]
             cur = ""

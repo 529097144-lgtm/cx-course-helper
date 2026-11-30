@@ -1,10 +1,20 @@
 # -*- coding: utf-8 -*-
-"""调用 DeepSeek（或千问 MaaS）的 OpenAI 兼容接口，用于批量答选择题。"""
+"""调用 OpenAI 兼容接口（默认 DeepSeek），用于批量答选择题。
+
+配置优先级：显式参数 > 环境变量（GUI 会注入 DSH_CX_LLM_KEY/BASE/MODEL） > 默认值。
+环境变量没给 Key 时，回退读取 ~/.dsh/.credentials.yaml（可选）。
+"""
 import json
 import os
 import urllib.request
 
 CRED = os.environ.get("DSH_CX_CRED") or os.path.join(os.path.expanduser("~"), ".dsh", ".credentials.yaml")
+DEFAULT_BASE = "https://api.deepseek.com/v1"
+DEFAULT_MODEL = "deepseek-chat"
+
+
+def _env_key():
+    return (os.environ.get("DSH_CX_LLM_KEY") or "").strip()
 
 
 def _read_key(name):
@@ -18,11 +28,13 @@ def _read_key(name):
     return None
 
 
-def chat(messages, model="deepseek-chat", base="https://api.deepseek.com/v1", key_name="DEEPSEEK_API_KEY",
+def chat(messages, model=None, base=None, key_name="DEEPSEEK_API_KEY",
          timeout=120, temperature=0.2):
-    key = _read_key(key_name)
+    key = _env_key() or _read_key(key_name)
     if not key:
-        raise RuntimeError("no api key")
+        raise RuntimeError("no api key：请在应用「设置」页填写 LLM Key")
+    model = (model or os.environ.get("DSH_CX_LLM_MODEL") or DEFAULT_MODEL).strip()
+    base = (base or os.environ.get("DSH_CX_LLM_BASE") or DEFAULT_BASE).strip()
     body = json.dumps({
         "model": model,
         "messages": messages,
@@ -44,7 +56,7 @@ SYSTEM = (
 )
 
 
-def answer_quiz(quiz_text, model="deepseek-chat", base="https://api.deepseek.com/v1", key_name="DEEPSEEK_API_KEY"):
+def answer_quiz(quiz_text, model=None, base=None, key_name="DEEPSEEK_API_KEY"):
     out = chat([
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": quiz_text},

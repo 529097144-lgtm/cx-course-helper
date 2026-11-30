@@ -1,9 +1,24 @@
-# 打包成单文件 exe（需要 Python 3.10+ 与 pyinstaller）
-$ErrorActionPreference = "Stop"
+﻿# Build standalone exe (requires Python 3.10+ and pyinstaller)
+# NOTE: keep ErrorActionPreference=Continue; PyInstaller writes progress to stderr,
+# which PowerShell 5.1 would otherwise turn into fatal native-command errors.
+$ErrorActionPreference = "Continue"
+Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
+
 $py = "python"
-if (Get-Command python -ErrorAction SilentlyContinue) { $py = "python" }
-elseif (Get-Command py -ErrorAction SilentlyContinue) { $py = "py" }
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    if (Get-Command py -ErrorAction SilentlyContinue) { $py = "py" } else { throw "Python not found in PATH" }
+}
+
 & $py -m pip install --quiet pyinstaller
-& $py -m PyInstaller --noconfirm --clean --onefile --noconsole --name CXHelper ^
-    --add-data "ocr.ps1;." --add-data "chapters_raw.json;." app.py
-Write-Host "完成：dist\CXHelper.exe"
+if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller failed" }
+
+$pyArgs = @(
+    "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--noconsole",
+    "--name", "CXHelper",
+    "--add-data", "ocr.ps1;.",
+    "--add-data", "chapters_raw.json;.",
+    "app.py"
+)
+& $py @pyArgs
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
+Write-Host "Build OK: dist\CXHelper.exe"

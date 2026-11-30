@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""检查 CDP 浏览器是否已登录学习通，输出 OK / NEED_LOGIN。"""
+"""检查 CDP 浏览器是否已登录学习通。
+
+只有拿到**正向证据**（mooc 课程页 URL + 学生学习页特征）才输出 OK；
+登录页 / 错误页 / 空白页一律不判成功。
+"""
 import os
 import sys
 
@@ -22,15 +26,26 @@ def main():
         print("NO_PAGE")
         return 1
     p = cdp.Page(target=pages[0])
-    p.navigate(URL, wait=7)
-    url = p.eval("location.href") or ""
-    title = p.title() or ""
-    text = (p.eval("(document.body.innerText||'').slice(0,120)") or "").replace("\n", " ")
-    if "passport2.chaoxing.com/login" in url or "用户登录" in title:
+    try:
+        p.navigate(URL, wait=8)
+    except Exception as e:
+        print("NAV_FAIL|" + str(e)[:80])
+        return 5
+    url = (p.eval("location.href") or "")
+    title = (p.title() or "")
+    text = (p.eval("(document.body.innerText||'').slice(0,300)") or "")
+    if "passport2.chaoxing.com/login" in url or "用户登录" in title or "用户登录" in text[:40]:
         print("NEED_LOGIN")
         return 2
-    print("OK|" + title + "|" + text[:60])
-    return 0
+    # 正向证据：课程页 URL + 学生学习页特征（回到课程/目录/任务点）
+    url_ok = ("mooc1" in url and "/mycourse/" in url)
+    page_ok = ("学生学习" in title) or ("回到课程" in text) or ("任务点" in text) or ("目录" in text)
+    locked = "章节未开放" in text
+    if url_ok and page_ok:
+        print("OK|" + title + "|" + text.replace("\n", " ")[:60] + ("(章节未开放也算已登录)" if locked else ""))
+        return 0
+    print("UNKNOWN|" + title[:30] + "|" + url[:80] + "|" + text.replace("\n", " ")[:40])
+    return 6
 
 
 if __name__ == "__main__":

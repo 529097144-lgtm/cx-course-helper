@@ -6,7 +6,9 @@
 import base64
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 
 import cdp
@@ -132,6 +134,8 @@ def iframe_pos(page):
 
 def ocr_quiz(page, tag="quiz"):
     """把 quiz 区域分片截取并 OCR，返回 (路径, 文本行列表)。"""
+    # tag 里可能含 /（如 1.4.2/q1），直接拼文件名会变成多级目录写不进去
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(tag)) or "quiz"
     os.makedirs(SHOTS, exist_ok=True)
     try:
         page.eval("window.scrollTo(0, 0); 'ok'")
@@ -156,15 +160,18 @@ def ocr_quiz(page, tag="quiz"):
                 "clip": {"x": x, "y": y + y0, "width": w, "height": ph, "scale": 2}})
         except Exception:
             break
-        path = os.path.join(SHOTS, f"{tag}_{int(time.time())}_{y0}.png")
+        path = os.path.join(SHOTS, f"{safe}_{int(time.time())}_{y0}.png")
         if first_path is None:
             first_path = path
         try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
                 f.write(base64.b64decode(shot["result"]["data"]))
-            lines.extend(_ocr_image(path))
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"截图写入失败：{path}: {e}", file=sys.stderr)
+            y0 += ph
+            continue
+        lines.extend(_ocr_image(path))
         y0 += ph
     return first_path, lines
 
