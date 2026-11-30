@@ -9,13 +9,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cdp
 
 WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
-HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or (
-    "https://mooc1-3.chaoxing.com/mycourse/studentcourse?courseId=266214633"
-    "&cpi=598302952&clazzid=158221760&enc=f24762be5aebe6c69264cf44737f0ab2"
-)
+HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
 
 
 def main():
+    if not HOME_URL:
+        print("NEED_CONFIG")
+        return 4
     pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
     if not pages:
         print("NO_PAGE")
