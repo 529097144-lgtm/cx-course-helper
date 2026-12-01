@@ -19,7 +19,7 @@
 | 系统 | 安装包 | 说明 |
 |---|---|---|
 | Windows | [CXHelper-1.2.0-windows.zip](https://github.com/529097144-lgtm/cx-course-helper/releases/download/v1.2.0-win/CXHelper-1.2.0-windows.zip) | 解压双击 `CXHelper.exe`，无需安装 Python |
-| macOS | [CXHelper-1.1.8-macOS.zip](https://github.com/529097144-lgtm/cx-course-helper/releases/download/v1.1.8-macos/CXHelper-1.1.8-macOS.zip) | 解压双击「启动 CXHelper.command」，需要 Python 3（macOS 包为 1.1.8，稍后可在 Mac 上按源码重建） |
+| macOS | [CXHelper-1.2.0-macOS.zip](https://github.com/529097144-lgtm/cx-course-helper/releases/download/v1.2.0-macos/CXHelper-1.2.0-macOS.zip) | 解压双击「启动 CXHelper.command」，已内置 Python 运行环境（包内 VERSION 显示 1.1.8 属打包时未同步，代码为 1.2.0） |
 
 发布页：https://github.com/529097144-lgtm/cx-course-helper/releases
 
