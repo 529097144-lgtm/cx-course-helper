@@ -8,4 +8,5 @@ config.json
 state.json
 shots/
 edge-profile/
+/courses/
 .DS_Store

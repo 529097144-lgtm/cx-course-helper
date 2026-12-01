@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cdp
+from chapter_catalog import course_key_from_url
 
 URL = os.environ.get("DSH_CX_CHECK_URL") or ""
 
@@ -25,7 +26,12 @@ def main():
     if not pages:
         print("NO_PAGE")
         return 1
-    p = cdp.Page(target=pages[0])
+    key = course_key_from_url(URL)
+    if not key:
+        print("NEED_CONFIG")
+        return 4
+    target = next((t for t in pages if course_key_from_url(t.get("url")) == key), pages[0])
+    p = cdp.Page(target=target)
     # 浏览器已经在课程章节页时直接判断，不再跳到配置里的旧 URL（旧 enc 会踢到错误页）
     try:
         cur_url = p.eval("location.href") or ""
@@ -33,14 +39,14 @@ def main():
         cur_text = p.eval("(document.body.innerText||'').slice(0,300)") or ""
     except Exception:
         cur_url, cur_title, cur_text = "", "", ""
-    if ("studentstudy" in cur_url and "mooc" in cur_url and "passport2" not in cur_url
+    if (course_key_from_url(cur_url) == key and "/studentstudy" in cur_url
             and ("学生学习" in cur_title or "回到课程" in cur_text)):
-        print("OK|" + cur_title + "|" + cur_text.replace("\n", " ")[:60])
+        print("OK|已确认学习通课程页")
         return 0
     try:
         p.navigate(URL, wait=8)
-    except Exception as e:
-        print("NAV_FAIL|" + str(e)[:80])
+    except Exception:
+        print("NAV_FAIL|无法打开课程页")
         return 5
     url = (p.eval("location.href") or "")
     title = (p.title() or "")
@@ -53,13 +59,13 @@ def main():
         print("OK_ENC_INVALID|" + title[:20] + "|已登录，但课程参数(enc)无效，需要重新读取课程参数")
         return 0
     # 正向证据：课程页 URL + 学生学习页特征（回到课程/目录/任务点）
-    url_ok = ("mooc1" in url and "/mycourse/" in url)
+    url_ok = course_key_from_url(url) == key
     page_ok = ("学生学习" in title) or ("回到课程" in text) or ("任务点" in text) or ("目录" in text)
     locked = "章节未开放" in text
     if url_ok and page_ok:
-        print("OK|" + title + "|" + text.replace("\n", " ")[:60] + ("(章节未开放也算已登录)" if locked else ""))
+        print("OK|已确认学习通课程页" + ("（章节未开放）" if locked else ""))
         return 0
-    print("UNKNOWN|" + title[:30] + "|" + url[:80] + "|" + text.replace("\n", " ")[:40])
+    print("UNKNOWN|无法确认学习通登录状态")
     return 6
 
 

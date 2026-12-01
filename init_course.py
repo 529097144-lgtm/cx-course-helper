@@ -1,24 +1,16 @@
 # -*- coding: utf-8 -*-
-"""从已登录的浏览器里抓课程章节树，生成 chapters_raw.json。
-
-v1.1.5：
-- 目录树可能默认折叠（只有 h4 父级、没有 h5 子级）：先检测，必要时点开所有展开图标
-  （学习通是 i.knowledgeOpenBtn），点完重新数节点；取节点最多的一次
-- 结果与「已有文件 / 随包默认数据 / .bak-full 备份」合并去重，避免一次抓不全把好数据覆盖
-"""
-import json
+"""从已登录的浏览器读取并保存当前课程的章节目录。"""
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cdp
+from chapter_catalog import chapter_rows, course_key_from_url, save_catalog
 
 WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
 HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
 CHECK_URL = os.environ.get("DSH_CX_CHECK_URL") or ""
-DATA_PATH = os.path.join(WORK, "chapters_raw.json")
-BAK_PATH = os.path.join(WORK, "chapters_raw.bak-full.json")
 
 SCRAPE_JS = r"""
 (() => {
@@ -118,35 +110,20 @@ def _wait_tree(p, seconds):
     return best
 
 
-def _load_json(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            v = json.load(f)
-        return v if isinstance(v, list) else []
-    except Exception:
-        return []
-
-
-def _bundled_data():
-    """随包带的默认章节数据（_MEIPASS 或脚本目录）。"""
-    cands = []
-    meipass = getattr(sys, "_MEIPASS", "")
-    if meipass:
-        cands.append(os.path.join(meipass, "chapters_raw.json"))
-    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "chapters_raw.json"))
-    for c in cands:
-        v = _load_json(c)
-        if v:
-            return v
-    return []
-
-
 def main():
+    key = course_key_from_url(CHECK_URL)
+    if not key:
+        print("NEED_CONFIG|请先读取当前课程参数")
+        return 4
     pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
     if not pages:
         print("NO_PAGE")
         return 1
-    p = cdp.Page(target=pages[0])
+    target = next((t for t in pages if course_key_from_url(t.get("url")) == key), None)
+    if not target:
+        print("WRONG_COURSE|请先在专用浏览器中打开对应的课程页，再重新抓取")
+        return 4
+    p = cdp.Page(target=target)
 
     # 1) 当前页先看有没有树
     r = _wait_tree(p, 6)
@@ -163,15 +140,12 @@ def main():
             if not r:
                 print("旧版页也没目录，点开目录：", p.eval(OPEN_CATALOG_JS))
                 r = _wait_tree(p, 8)
-        except Exception as e:
-            print("跳旧版章节页失败：", e)
+        except Exception:
+            print("跳旧版章节页失败")
 
     # 3b) 还没有 → 跳课程主页
     if not r:
-        if not HOME_URL:
-            print("NEED_CONFIG")
-            return 4
-        p.navigate(HOME_URL, wait=8)
+        p.navigate(HOME_URL if course_key_from_url(HOME_URL) == key else CHECK_URL, wait=8)
         body_txt = ""
         try:
             body_txt = (p.eval("(document.body.innerText||'').slice(0,300)") or "")
@@ -192,19 +166,10 @@ def main():
             pass
         time.sleep(4)
         r = _wait_tree(p, 15)
-    if not r:
-        cur = ""
-        try:
-            cur = p.eval("location.href") or ""
-        except Exception:
-            pass
-        print("NO_TREE|没有找到课程目录（#coursetree）。请在浏览器里打开课程章节页并确认已登录。当前页：" + cur[:120])
-        return 2
-
     # 5) 只有父级没有子级 → 点开展开图标，反复几次取节点最多的一次
-    best = r
+    best = r or {}
     for i in range(3):
-        if best.get("h5"):
+        if not best or best.get("h5"):
             break
         try:
             print("只有父级(h4=%d, h5=0)，展开：%s" % (best.get("h4", 0), p.eval(EXPAND_JS)))
@@ -226,54 +191,25 @@ def main():
             if r3 and len(r3.get("data") or []) > len(best.get("data") or []):
                 best = r3
 
-    data = best.get("data") or []
+    data = chapter_rows(best.get("data"))
     if not data:
         # 兜底：直接扫页面里的章节元素/链接
         try:
-            fb = p.eval(FALLBACK_JS) or []
+            fb = chapter_rows(p.eval(FALLBACK_JS))
         except Exception:
             fb = []
         if fb:
             print("目录树不可用，改用页面元素兜底抓取：", len(fb), "条")
             data = fb
         else:
-            print("NO_TREE|目录存在但没抓到节点（h4=%s h5=%s）" % (best.get("h4"), best.get("h5")))
+            print("NO_TREE|没有抓到章节，请确认浏览器已登录并打开当前课程的目录")
             return 2
 
-    # 6) 合并：本次抓取 + 已有文件 + 随包默认 + .bak-full
-    merged, seen = [], set()
-
-    def _add(items, why):
-        n = 0
-        for c in items or []:
-            cid = c.get("chapterId")
-            if not cid or cid in seen:
-                continue
-            seen.add(cid)
-            merged.append(c)
-            n += 1
-        return n
-
-    n_new = _add(data, "scraped")
-    n_old = _add(_load_json(DATA_PATH), "existing")
-    n_bund = _add(_bundled_data(), "bundled")
-    n_bak = _add(_load_json(BAK_PATH), "bak")
-    primary = _load_json(DATA_PATH)
-    if len(primary) > len(data):
-        merged.sort(key=lambda c: 0)  # 保持插入顺序即可
-
-    os.makedirs(WORK, exist_ok=True)
-    with open(DATA_PATH, "w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False, indent=1)
-    # 数量够多时留一份干净备份，供以后抓不全时兜底
-    if len(merged) >= 50:
-        with open(BAK_PATH, "w", encoding="utf-8") as f:
-            json.dump(merged, f, ensure_ascii=False, indent=1)
-    note = ""
-    if len(data) < 100:
-        note = "（本次抓取偏少，已用随包/旧数据补全）"
-    print(f"OK 本次 {len(data)}（h4={best.get('h4')} h5={best.get('h5')}）"
-          f" | 新增 {n_new} 旧文件 {n_old} 随包 {n_bund} 备份 {n_bak} | 合并后 {len(merged)}{note} -> {DATA_PATH}")
+    if course_key_from_url(p.eval("location.href")) != key:
+        print("WRONG_COURSE|抓取期间页面切换到了其他课程，请重新抓取")
+        return 4
+    save_catalog(WORK, key, data)
+    print(f"OK 已抓取当前课程 {len(data)} 节")
     return 0
 
 

@@ -16,7 +16,6 @@ $pyArgs = @(
     "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--noconsole",
     "--name", "CXHelper",
     "--add-data", "ocr.ps1;.",
-    "--add-data", "chapters_raw.json;.",
     "--add-data", "VERSION;.",
     "app.py"
 )

@@ -10,22 +10,26 @@
 
 依赖：仅标准库 + 本目录的 watch_core.py 等模块（打包后全部内置）。
 """
+import argparse
 import base64
 import ctypes
 import ctypes.wintypes as wt
 import json
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import urllib.request
+from urllib.parse import urlencode
 
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
+
+import llm
+from chapter_catalog import completed_ids, course_file, course_key, course_url_parts, load_catalog
 
 APP_VERSION = "1.1.0"
 
@@ -67,6 +71,7 @@ DEFAULTS = {
     "llmBase": "https://api.deepseek.com/v1",
     "llmModel": "deepseek-chat",
     "llmKey": "",
+    "reviewOnAnswerError": False,
 }
 
 
@@ -82,7 +87,7 @@ def _blob(data):
 
 
 def dpapi_encrypt(text):
-    """用当前 Windows 用户的 DPAPI 加密，返回 dpapi:base64；失败则原样返回。"""
+    """用当前 Windows 用户的 DPAPI 加密。"""
     if not text:
         return ""
     try:
@@ -90,14 +95,14 @@ def dpapi_encrypt(text):
         bin_blob, _keep = _blob(data)
         out = _DATA_BLOB()
         if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(bin_blob), None, None, None, None, 0x1, ctypes.byref(out)):
-            return text
+            raise OSError("Windows DPAPI 加密失败")
         try:
             enc = ctypes.string_at(out.pbData, out.cbData)
         finally:
             ctypes.windll.kernel32.LocalFree(out.pbData)
         return "dpapi:" + base64.b64encode(enc).decode()
-    except Exception:
-        return text
+    except Exception as exc:
+        raise OSError("无法加密 API Key，设置未保存") from exc
 
 
 def dpapi_decrypt(text):
@@ -139,7 +144,7 @@ def load_config():
 def save_config(cfg):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     out = dict(cfg)
-    out["llmKey"] = dpapi_encrypt(str(cfg.get("llmKey") or ""))
+    out["llmKey"] = dpapi_encrypt(str(cfg.get("llmKey") or "")) if sys.platform == "win32" else ""
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
@@ -148,15 +153,16 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_PATH)
 
 
-def script_env(cfg):
+def config_course_key(cfg):
+    return course_key(cfg.get("moocHost"), cfg.get("courseId"), cfg.get("clazzid"))
+
+
+def script_env(cfg, include_llm=False):
     env = dict(os.environ)
     env.update({
         "DSH_CX_WORKDIR": cfg["workdir"],
         "DSH_CX_CDP_PORT": str(cfg["cdpPort"]),
         "DSH_CX_OCR": os.path.join(RES_DIR, "ocr.ps1"),
-        "DSH_CX_LLM_KEY": str(cfg.get("llmKey") or ""),
-        "DSH_CX_LLM_BASE": cfg.get("llmBase") or DEFAULTS["llmBase"],
-        "DSH_CX_LLM_MODEL": cfg.get("llmModel") or DEFAULTS["llmModel"],
         "DSH_CX_COURSE_ID": str(cfg.get("courseId") or ""),
         "DSH_CX_CLAZZID": str(cfg.get("clazzid") or ""),
         "DSH_CX_ENC": str(cfg.get("enc") or ""),
@@ -165,13 +171,21 @@ def script_env(cfg):
         "DSH_CX_COURSE_HOME": cfg.get("courseHomeUrl") or "",
         "DSH_CX_CHECK_URL": (
             f"https://{cfg.get('moocHost') or DEFAULTS['moocHost']}/mooc-ans/mycourse/studentstudy?"
-            f"chapterId={cfg.get('checkChapterId') or ''}"
-            f"&courseId={cfg.get('courseId') or ''}"
-            f"&clazzid={cfg.get('clazzid') or ''}"
-            f"&enc={cfg.get('enc') or ''}"
-        ),
+            + urlencode({"chapterId": cfg.get("checkChapterId") or "",
+                         **{k: cfg.get(k) or "" for k in ("courseId", "clazzid", "enc")}})
+        ) if config_course_key(cfg) else "",
         "PYTHONIOENCODING": "utf-8",
     })
+    if include_llm:
+        env["DSH_CX_REVIEW_ON_ANSWER_ERROR"] = "1" if cfg.get("reviewOnAnswerError") is True else "0"
+    else:
+        env.pop("DSH_CX_REVIEW_ON_ANSWER_ERROR", None)
+    for config_name, env_name in (("llmKey", "DSH_CX_LLM_KEY"), ("llmBase", "DSH_CX_LLM_BASE"),
+                                  ("llmModel", "DSH_CX_LLM_MODEL")):
+        if include_llm:
+            env[env_name] = cfg.get(config_name) or DEFAULTS[config_name]
+        else:
+            env.pop(env_name, None)
     return env
 
 
@@ -200,7 +214,7 @@ def launch_browser(cfg):
         cfg["edgePath"],
         f"--user-data-dir={profile}",
         f"--remote-debugging-port={cfg['cdpPort']}",
-        "--remote-allow-origins=*",
+        "--remote-debugging-address=127.0.0.1",
         "--no-first-run",
         "--no-default-browser-check",
         cfg.get("loginUrl") or DEFAULTS["loginUrl"],
@@ -216,10 +230,13 @@ def launch_browser(cfg):
     return False, "浏览器已启动，但调试端口没通：检查 9222 是否被占用。"
 
 
-def read_state(workdir):
+def read_state(workdir, key):
+    if not key:
+        return {}
     try:
-        with open(os.path.join(workdir, "state.json"), encoding="utf-8") as f:
-            return json.load(f)
+        with open(course_file(workdir, key, "state.json"), encoding="utf-8") as f:
+            state = json.load(f)
+            return state if isinstance(state, dict) else {}
     except Exception:
         return {}
 
@@ -248,18 +265,24 @@ def pid_alive(pid):
 
 def child_mode():
     args = sys.argv[1:]
-    if not args:
+    if not args or args[0] not in ("--run-watch", "--check-login", "--read-course", "--init-course"):
         return False
+    # Windows 独立打包程序可能忽略 PYTHONIOENCODING。界面统一按 UTF-8 读取管道。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     mode = args[0]
     try:
         if mode == "--run-watch":
-            phase = args[1] if len(args) > 1 else "required"
-            hours = float(args[2]) if len(args) > 2 else 20.0
-            start_text = ""
-            if len(args) > 4 and args[3] == "--start-text":
-                start_text = args[4]
+            parser = argparse.ArgumentParser(prog="--run-watch")
+            parser.add_argument("phase", nargs="?", default="required", choices=("required", "elective", "both"))
+            parser.add_argument("hours", nargs="?", type=float, default=20.0)
+            parser.add_argument("--start-text", default="")
+            parser.add_argument("--chapter-ids", type=lambda value: value.split(","))
+            options = parser.parse_args(args[1:])
             import watch_core
-            watch_core.run(phase=phase, max_hours=hours, start_text=start_text)
+            watch_core.run(phase=options.phase, max_hours=options.hours, start_text=options.start_text,
+                           chapter_ids=options.chapter_ids)
             return True
         if mode == "--check-login":
             import check_login_state
@@ -268,7 +291,8 @@ def child_mode():
             return True
         if mode == "--read-course":
             import cdp
-            pages = [t for t in cdp.list_targets() if t.get("type") == "page"]
+            pages = [t for t in cdp.list_targets()
+                     if t.get("type") == "page" and course_url_parts(t.get("url"))]
             if not pages:
                 print("NO_PAGE")
                 return True
@@ -293,57 +317,97 @@ class App:
     def __init__(self, root):
         self.root = root
         self.cfg = load_config()
-        self._prepare_workdir()
         self.proc = None
         self.msgq = queue.Queue()
+        self.selected_chapters = ()
+        self.selection_scope = None
+        self.scraping = False
         self._build()
+        self.refresh_chapters()
         self._tick_status()
         self._tick_msgq()
 
-    def _prepare_workdir(self):
-        """确保工作目录存在，并把随包的默认章节数据放进去（首次使用）。"""
-        try:
-            wd = self.cfg.get("workdir") or os.path.join(CONFIG_DIR, "work")
-            os.makedirs(wd, exist_ok=True)
-            ch = os.path.join(wd, "chapters_raw.json")
-            bundled = os.path.join(RES_DIR, "chapters_raw.json")
-            if not os.path.exists(ch) and os.path.exists(bundled):
-                import shutil
-                shutil.copyfile(bundled, ch)
-        except Exception:
-            pass
-
     def refresh_chapters(self):
         """把工作目录里的章节列表填进「起始章节」下拉。"""
-        wd = self.vars["workdir"].get().strip() if hasattr(self, "vars") else self.cfg.get("workdir", "")
-        path = os.path.join(wd or self.cfg.get("workdir", ""), "chapters_raw.json")
+        cfg = self._cfg_from_ui()
+        wd, key = cfg["workdir"], config_course_key(cfg)
+        chapters = load_catalog(wd, key)
+        done = completed_ids(read_state(wd, key))
         items = ["从第一个未完成章节开始"]
-        try:
-            with open(path, encoding="utf-8") as f:
-                chs = json.load(f) or []
-        except Exception:
-            chs = []
-        if not chs:
-            # 用随包默认数据兜底，保证列表可用
-            for cand in (os.path.join(RES_DIR, "chapters_raw.json"),
-                         os.path.join(getattr(sys, "_MEIPASS", ""), "chapters_raw.json")):
-                try:
-                    with open(cand, encoding="utf-8") as f:
-                        chs = json.load(f) or []
-                    if chs:
-                        break
-                except Exception:
-                    continue
-        try:
-            done = set(read_state(wd).get("required_done") or []) | set(read_state(wd).get("elective_done") or [])
-            for c in chs:
-                if c.get("chapterId") and c["chapterId"] not in done:
-                    items.append(str(c.get("text") or "")[:40])
-        except Exception:
-            pass
-        if hasattr(self, "start_choice"):
-            self.start_choice.configure(values=items)
-            self.status.set(f"章节列表已刷新（共 {len(items)-1} 个未完成章节）")
+        items.extend(str(c.get("text") or "")[:40] for c in chapters if c["chapterId"] not in done)
+        if self.selection_scope and (self.selection_scope != (wd, key)
+                                     or set(self.selected_chapters).difference(c["chapterId"] for c in chapters)):
+            self.selection_text.set("请重新选择")
+        elif self.selected_chapters:
+            self.selection_text.set(f"已选 {len(self.selected_chapters)} 节")
+        self.start_choice.configure(values=items)
+        if self.start_choice.get() not in items:
+            self.start_choice.current(0)
+        self.status.set(f"当前课程已抓取 {len(chapters)} 节")
+
+    def clear_selection(self):
+        self.selected_chapters = ()
+        self.selection_scope = None
+        self.selection_text.set("")
+        self.selection_clear.configure(state="disabled")
+        self.phase.configure(state="readonly")
+        self.start_choice.configure(state="readonly")
+
+    def on_select_chapters(self):
+        cfg = self._cfg_from_ui()
+        wd, key = cfg["workdir"], config_course_key(cfg)
+        chapters = load_catalog(wd, key)
+        if not chapters:
+            messagebox.showinfo("没有章节", "请先在「登录与课程」页抓取当前课程的章节。", parent=self.root)
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("单独选择章节")
+        dlg.geometry("680x510")
+        dlg.transient(self.root)
+        ttk.Label(dlg, text="点击任意一节或几节课。确认后按课程目录顺序运行。").pack(anchor="w", padx=12, pady=10)
+        body = ttk.Frame(dlg)
+        body.pack(fill="both", expand=True, padx=12)
+        listing = tk.Listbox(body, selectmode="multiple", exportselection=False)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        listing.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        previous = set(self.selected_chapters) if self.selection_scope == (wd, key) else set()
+        done = completed_ids(read_state(wd, key))
+        for index, chapter in enumerate(chapters):
+            cid = chapter["chapterId"]
+            status = "  已完成" if cid in done else ""
+            listing.insert("end", f"{chapter.get('text') or '未命名章节'}  [{cid}]{status}")
+            if cid in previous:
+                listing.selection_set(index)
+        actions = ttk.Frame(dlg)
+        actions.pack(fill="x", padx=12, pady=10)
+        count = tk.StringVar(value=f"已选 {len(listing.curselection())} 节")
+        ttk.Label(actions, textvariable=count).pack(side="left")
+
+        def apply():
+            self.selected_chapters = tuple(chapters[i]["chapterId"] for i in listing.curselection())
+            self.selection_scope = (wd, key)
+            self.selection_text.set(f"已选 {len(self.selected_chapters)} 节")
+            self.selection_clear.configure(state="normal")
+            self.phase.configure(state="disabled")
+            self.start_choice.configure(state="disabled")
+            dlg.destroy()
+
+        confirm = ttk.Button(actions, text="确认选择", command=apply,
+                             state="normal" if listing.curselection() else "disabled")
+        confirm.pack(side="right")
+        ttk.Button(actions, text="取消", command=dlg.destroy).pack(side="right", padx=8)
+
+        def update_selection(_event):
+            total = len(listing.curselection())
+            count.set(f"已选 {total} 节")
+            confirm.configure(state="normal" if total else "disabled")
+
+        listing.bind("<<ListboxSelect>>", update_selection)
+        dlg.bind("<Escape>", lambda _event: dlg.destroy())
+        dlg.grab_set()
+        listing.focus_set()
 
     # ---- UI
     def _build(self):
@@ -384,6 +448,11 @@ class App:
         self.start_choice.set("从第一个未完成章节开始")
         self.start_choice.pack(side="left", padx=(0, 8))
         ttk.Button(bar2, text="刷新章节列表", command=self.refresh_chapters).pack(side="left")
+        ttk.Button(bar2, text="单独选择", command=self.on_select_chapters).pack(side="left", padx=8)
+        self.selection_text = tk.StringVar()
+        ttk.Label(bar2, textvariable=self.selection_text).pack(side="left")
+        self.selection_clear = ttk.Button(bar2, text="清除选择", command=self.clear_selection, state="disabled")
+        self.selection_clear.pack(side="left", padx=8)
 
         stat = ttk.LabelFrame(t1, text="运行状态")
         stat.pack(fill="x", padx=8, pady=(0, 8))
@@ -401,21 +470,19 @@ class App:
         # Tab2 登录 / 课程
         t2 = ttk.Frame(nb)
         nb.add(t2, text=" 登录与课程 ")
-        ttk.Label(t2, text="第一次使用按顺序做这三步：", font=("", 10, "bold")).pack(anchor="w", padx=12, pady=(12, 4))
-        ttk.Label(t2, text="1) 启动专用浏览器 → 在窗口里用手机「学习通 App」扫码登录\n"
-                          "2) 点「检查登录」确认 OK\n"
-                          "3) 换课程时先点「抓取课程章节」，再回「刷课」页开始",
+        ttk.Label(t2, text="在专用浏览器中扫码登录并打开课程章节页，然后读取课程参数。\n"
+                          "应用会自动抓取章节；需要更新目录时可再次点「抓取课程章节」。",
                   justify="left").pack(anchor="w", padx=12)
         row = ttk.Frame(t2)
         row.pack(fill="x", padx=12, pady=14)
         self.btn_browser = ttk.Button(row, text="① 启动专用浏览器", command=self.on_browser)
         self.btn_browser.pack(side="left", padx=(0, 10))
-        self.btn_login = ttk.Button(row, text="④ 检查登录", command=self.on_check_login)
-        self.btn_login.pack(side="left", padx=(0, 10))
+        self.btn_read = ttk.Button(row, text="② 读取课程参数", command=self.on_read_course)
+        self.btn_read.pack(side="left", padx=(0, 10))
         self.btn_init = ttk.Button(row, text="③ 抓取课程章节", command=self.on_init_course)
         self.btn_init.pack(side="left", padx=(0, 10))
-        self.btn_read = ttk.Button(row, text="② 读取课程参数", command=self.on_read_course)
-        self.btn_read.pack(side="left")
+        self.btn_login = ttk.Button(row, text="④ 检查登录", command=self.on_check_login)
+        self.btn_login.pack(side="left")
         self.lb_login = ttk.Label(t2, text="登录状态：未知", font=("", 10))
         self.lb_login.pack(anchor="w", padx=12, pady=6)
         self.t2out = scrolledtext.ScrolledText(t2, height=14, state="disabled", font=("Consolas", 9))
@@ -436,16 +503,13 @@ class App:
             ("cpi", "cpi"),
             ("checkChapterId", "任一可打开章节的 chapterId"),
             ("courseHomeUrl", "课程主页 URL"),
-            ("llmBase", "LLM 接口"),
-            ("llmModel", "LLM 模型"),
-            ("llmKey", "LLM Key"),
         ]
         for i, (k, label) in enumerate(fields):
             ttk.Label(t3, text=label + "：").grid(row=i, column=0, sticky="e", padx=8, pady=3)
             v = tk.StringVar(value=str(self.cfg.get(k, "")))
             self.vars[k] = v
             ent = ttk.Entry(t3, textvariable=v, width=72,
-                            show="\u2022" if k == "llmKey" else "")
+                            show="\u2022" if k == "enc" else "")
             ent.grid(row=i, column=1, sticky="we", padx=8, pady=3)
             if k in ("workdir", "edgePath"):
                 ttk.Button(t3, text="浏览…", width=7,
@@ -457,7 +521,36 @@ class App:
         ttk.Button(srow, text="打开工作目录", command=self.on_open_workdir).pack(side="left", padx=(0, 10))
         ttk.Button(srow, text="打开日志", command=self.on_open_log).pack(side="left")
 
-        # Tab4 完整日志
+        api = ttk.Frame(nb)
+        nb.add(api, text=" API 设置 ")
+        self.api_vars = {}
+        for i, (key, label) in enumerate((("llmBase", "API 地址"), ("llmModel", "模型"),
+                                          ("llmKey", "API Key"))):
+            ttk.Label(api, text=label).grid(row=i, column=0, sticky="e", padx=12, pady=(10, 0))
+            var = tk.StringVar(value=self.cfg[key])
+            self.api_vars[key] = var
+            ttk.Entry(api, textvariable=var, show="\u2022" if key == "llmKey" else "").grid(
+                row=i, column=1, sticky="ew", padx=(0, 12), pady=(10, 0))
+        api.columnconfigure(1, weight=1)
+        note = "AI 答题会将题干和选项发送给所配置的模型服务。"
+        if sys.platform != "win32":
+            note += " API Key 仅在本次运行期间保留。"
+        ttk.Label(api, text=note, wraplength=700).grid(
+            row=3, column=1, sticky="w", padx=(0, 12), pady=(10, 0))
+        self.review_on_answer_error = tk.BooleanVar(value=self.cfg.get("reviewOnAnswerError") is True)
+        ttk.Checkbutton(api, text="答题异常时人工核对", variable=self.review_on_answer_error).grid(
+            row=4, column=1, sticky="w", pady=(10, 0))
+        ttk.Label(api, text="默认自动重试。勾选后，答题异常时停止本轮并保留当前页面。").grid(
+            row=5, column=1, sticky="w", pady=(4, 0))
+        api_actions = ttk.Frame(api)
+        api_actions.grid(row=6, column=1, sticky="w", pady=12)
+        ttk.Button(api_actions, text="保存 API 设置", command=self.on_save_api).pack(side="left")
+        self.api_test = ttk.Button(api_actions, text="测试连接", command=self.on_test_api)
+        self.api_test.pack(side="left", padx=8)
+        self.api_status = tk.StringVar()
+        ttk.Label(api, textvariable=self.api_status, wraplength=700).grid(row=7, column=1, sticky="w")
+
+        # 完整日志
         t4 = ttk.Frame(nb)
         nb.add(t4, text=" 完整日志 ")
         top = ttk.Frame(t4)
@@ -486,16 +579,60 @@ class App:
         cfg = dict(self.cfg)
         for k, v in self.vars.items():
             cfg[k] = v.get().strip()
+        cfg["workdir"] = os.path.abspath(os.path.expanduser(cfg["workdir"] or DEFAULTS["workdir"]))
         try:
             cfg["cdpPort"] = int(cfg["cdpPort"] or 9222)
         except Exception:
             cfg["cdpPort"] = 9222
         return cfg
 
+    def _commit_config(self, cfg):
+        try:
+            save_config(cfg)
+        except OSError as exc:
+            messagebox.showerror("保存设置失败", str(exc), parent=self.root)
+            return False
+        self.cfg = cfg
+        return True
+
     def on_save(self):
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
-        self.status.set("设置已保存：" + CONFIG_PATH)
+        if self._commit_config(self._cfg_from_ui()):
+            self.refresh_chapters()
+            self.status.set("设置已保存")
+
+    def _api_config(self):
+        cfg = {key: var.get().strip() or DEFAULTS[key] for key, var in self.api_vars.items()}
+        llm.completion_url(cfg["llmBase"])
+        return cfg
+
+    def on_save_api(self):
+        try:
+            cfg = self._api_config()
+        except llm.LLMError as exc:
+            self.api_status.set(str(exc))
+            return
+        if self._commit_config({**self.cfg, **cfg, "reviewOnAnswerError": self.review_on_answer_error.get()}):
+            self.api_status.set("API 设置已保存")
+
+    def on_test_api(self):
+        try:
+            cfg = self._api_config()
+        except llm.LLMError as exc:
+            self.api_status.set(str(exc))
+            return
+        self.api_test.configure(state="disabled")
+        self.api_status.set("正在测试模型连接…")
+
+        def work():
+            try:
+                llm.chat([{"role": "user", "content": "请只回复 OK。"}],
+                         base=cfg["llmBase"], model=cfg["llmModel"], key=cfg["llmKey"],
+                         timeout=15, max_tokens=64)
+                self._emit(("api", "连接成功，模型已返回响应"))
+            except Exception as exc:
+                self._emit(("api", str(exc) if isinstance(exc, llm.LLMError) else "连接测试失败"))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def on_open_workdir(self):
         wd = self.vars["workdir"].get().strip()
@@ -522,29 +659,34 @@ class App:
 
     # ---- 操作
     def on_browser(self):
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
+        cfg = self._cfg_from_ui()
+        if not self._commit_config(cfg):
+            return
         self.status.set("正在启动专用浏览器…")
 
         def work():
-            ok, msg = launch_browser(self.cfg)
+            ok, msg = launch_browser(cfg)
             self._emit(("t2", msg))
             self._emit(("status", msg.split("\n")[0]))
         threading.Thread(target=work, daemon=True).start()
 
     def on_check_login(self):
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
+        if self.scraping or (self.proc is not None and self.proc.poll() is None):
+            self.status.set("请等待当前任务结束后再检查登录")
+            return
+        cfg = self._cfg_from_ui()
+        if not self._commit_config(cfg):
+            return
         self.lb_login.configure(text="登录状态：检查中…")
         self.status.set("正在检查登录…")
 
         def work():
             try:
-                p = subprocess.run(self_base_cmd() + ["--check-login"], env=script_env(self.cfg),
-                                   capture_output=True, text=True, timeout=120)
+                p = subprocess.run(self_base_cmd() + ["--check-login"], env=script_env(cfg),
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=120)
                 out = (p.stdout or "") + (p.stderr or "")
                 if "OK_ENC_INVALID" in out:
-                    self._emit(("login", "登录状态：✅ 已登录（⚠ 但课程 enc 无效 → 请打开你的课程页后点「④ 读取课程参数」）"))
+                    self._emit(("login", "登录状态：✅ 已登录（⚠ 但课程 enc 无效 → 请打开你的课程页后点「② 读取课程参数」）"))
                 elif "OK|" in out:
                     self._emit(("login", "登录状态：✅ 已登录"))
                 elif "NEED_LOGIN" in out:
@@ -558,125 +700,111 @@ class App:
 
     def on_read_course(self):
         """从浏览器当前页面读取 courseId/clazzid/enc/cpi，填进设置（换电脑/换账号必用）。"""
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
+        if self.scraping or (self.proc is not None and self.proc.poll() is None):
+            return
+        cfg = self._cfg_from_ui()
+        if not self._commit_config(cfg):
+            return
         self.status.set("正在读取浏览器里的课程参数…")
 
         def work():
             try:
-                env = script_env(self.cfg)
+                env = script_env(cfg)
                 p = subprocess.run(self_base_cmd() + ["--read-course"], env=env,
-                                   capture_output=True, text=True, timeout=60)
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=60)
                 out = ((p.stdout or "") + (p.stderr or "")).strip()
                 line = [x for x in out.splitlines() if x.startswith("URL|")]
                 if not line:
-                    self._emit(("t2", "读取失败：没有拿到页面地址。\n" + out[-500:]))
+                    self._emit(("t2", "读取失败：请在专用浏览器中打开课程章节页。"))
                     self._emit(("status", "读取课程参数失败"))
                     return
                 url = line[0][4:].strip()
-                import urllib.parse
-                qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-                need = ["courseId", "clazzid", "enc"]
-                if not all(qs.get(k) for k in need):
-                    self._emit(("t2", "当前页面不是课程页：请在专用浏览器里打开课程（进入学习）后，再点这个按钮。\n当前地址：" + url[:120]))
+                parts = course_url_parts(url)
+                if not parts or not parts[1].get("enc"):
+                    self._emit(("t2", "请在专用浏览器中打开含课程参数的章节页。"))
                     self._emit(("status", "当前页不是课程页"))
                     return
-                self.root.after(0, lambda: self._apply_course_params(url, qs))
+                self._emit(("course", parts))
             except Exception as e:
                 self._emit(("t2", f"读取出错：{e}"))
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_course_params(self, url, qs):
-        import urllib.parse
-        host = urllib.parse.urlsplit(url).netloc or "mooc1-3.chaoxing.com"
+    def _apply_course_params(self, host, qs):
         self.vars["courseId"].set(qs.get("courseId", ""))
         self.vars["clazzid"].set(qs.get("clazzid", ""))
         self.vars["enc"].set(qs.get("enc", ""))
         self.vars["cpi"].set(qs.get("cpi", ""))
-        if qs.get("chapterId"):
-            self.vars["checkChapterId"].set(qs.get("chapterId"))
-        if host:
-            self.vars["moocHost"].set(host)
-        # 抓章节只需要一个「能打开且带有效 enc 的页面」：
-        # 如果当前就是章节页(studentstudy)，直接用它；但新版章节页没有目录树，规范成旧版 /mooc-ans 地址
-        if qs.get("chapterId") and "studentstudy" in url:
-            home = url
-            if "/mooc-ans/" not in home:
-                home = re.sub(r"^(https?://[^/]+)/mycourse/studentstudy",
-                              r"\1/mooc-ans/mycourse/studentstudy", home)
-            if qs.get("enc"):
-                if "enc=" not in home:
-                    home += ("&" if "?" in home else "?") + "enc=" + qs["enc"]
-        else:
-            scheme = "https"
-            home = (f"{scheme}://{host}/mycourse/studentcourse?courseId={qs.get('courseId','')}"
-                    f"&cpi={qs.get('cpi','')}&clazzid={qs.get('clazzid','')}&enc={qs.get('enc','')}")
-        self.vars["courseHomeUrl"].set(home)
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
-        msg = ("已读取课程参数：\n"
-               f"courseId={qs.get('courseId','')}\nclazzid={qs.get('clazzid','')}\n"
-               f"enc={qs.get('enc','')[:24]}…\ncpi={qs.get('cpi','')}\n"
-               "下一步：点「③ 抓取课程章节」，再回「刷课」页开始。")
-        self._emit(("t2", msg))
-        self._emit(("status", "课程参数已更新，正在自动抓取章节…"))
-        self.root.after(300, self.on_init_course)
+        self.vars["checkChapterId"].set(qs.get("chapterId", ""))
+        self.vars["moocHost"].set(host)
+        query = urlencode({key: qs[key] for key in ("courseId", "clazzid", "enc", "cpi") if key in qs})
+        self.vars["courseHomeUrl"].set(f"https://{host}/mycourse/studentcourse?{query}")
+        self.refresh_chapters()
+        self._set_out(self.t2out, f"已读取课程 {qs['courseId']}，班级 {qs['clazzid']}")
+        self.on_init_course()
 
     def on_init_course(self):
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
+        if self.scraping or (self.proc is not None and self.proc.poll() is None):
+            self.status.set("请等待当前任务结束后再抓取章节")
+            return
+        cfg = self._cfg_from_ui()
+        if not config_course_key(cfg) or not cfg.get("enc"):
+            self.status.set("请先在专用浏览器中打开课程并读取课程参数")
+            return
+        if not self._commit_config(cfg):
+            return
+        self.scraping = True
+        self.btn_init.configure(state="disabled")
         self.status.set("正在抓取课程章节…")
 
         def work():
             try:
-                os.makedirs(self.cfg["workdir"], exist_ok=True)
-                p = subprocess.run(self_base_cmd() + ["--init-course"], env=script_env(self.cfg),
-                                   capture_output=True, text=True, timeout=180)
+                p = subprocess.run(self_base_cmd() + ["--init-course"], env=script_env(cfg),
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=180)
                 out = ((p.stdout or "") + (p.stderr or "")).strip()
                 self._emit(("t2", out[-1500:]))
-                if "OK " in out:
-                    self.root.after(200, self.refresh_chapters)
-                    self._emit(("status", "章节抓取完成，已刷新起始章节列表"))
-                else:
-                    self._emit(("status", "章节抓取失败"))
+                self._emit(("scraped", p.returncode == 0
+                            and any(line == "RESULT_CODE 0" for line in out.splitlines())))
             except Exception as e:
                 self._emit(("t2", f"出错：{e}"))
+                self._emit(("scraped", False))
         threading.Thread(target=work, daemon=True).start()
 
     def on_start(self):
-        self.cfg = self._cfg_from_ui()
-        save_config(self.cfg)
-        wd = self.cfg["workdir"]
-        os.makedirs(wd, exist_ok=True)
-        ch_path = os.path.join(wd, "chapters_raw.json")
-        ch_list = None
-        if os.path.exists(ch_path):
-            try:
-                with open(ch_path, encoding="utf-8") as f:
-                    ch_list = json.load(f)
-            except Exception:
-                ch_list = None
-        if not ch_list:
+        if self.scraping or (self.proc is not None and self.proc.poll() is None):
+            return
+        cfg = self._cfg_from_ui()
+        wd, key = cfg["workdir"], config_course_key(cfg)
+        if not key or not cfg.get("enc"):
+            messagebox.showwarning("缺少课程参数", "请在专用浏览器打开课程，再点「② 读取课程参数」。")
+            return
+        chapters = load_catalog(wd, key)
+        if not chapters:
             if not messagebox.askyesno(
                     "没有章节数据",
-                    "工作目录里还没有可用的章节数据（chapters_raw.json 不存在或为空）。\n"
-                    "先启动浏览器登录，然后点「③ 抓取课程章节」。\n\n现在就去抓取吗？"):
+                    "当前课程还没有可用的章节目录。\n\n现在就去抓取吗？"):
                 return
             self.on_init_course()
             return
-        if not (self.cfg.get("enc") or "").strip():
-            messagebox.showwarning("缺少课程参数", "enc 等课程参数为空。\n请先登录，在「登录与课程」页点「④ 读取课程参数」。")
+        if self.selected_chapters and (
+                self.selection_scope != (wd, key)
+                or set(self.selected_chapters).difference(c["chapterId"] for c in chapters)):
+            messagebox.showwarning("需要重新选择", "课程或目录已变更，请重新点「单独选择」。")
             return
-        if not cdp_up(self.cfg["cdpPort"]):
+        if not cdp_up(cfg["cdpPort"]):
             messagebox.showwarning("浏览器未就绪", "专用浏览器没在运行，请先到「登录与课程」页启动。")
             return
         phase_map = {"必修": "required", "选修": "elective", "全部": "both"}
         phase = phase_map.get(self.phase.get(), "required")
         try:
             hours = float(self.hours.get())
+            if not 1 <= hours <= 48:
+                raise ValueError
         except Exception:
-            hours = 20.0
-        env = script_env(self.cfg)
+            messagebox.showwarning("运行时间无效", "请输入 1 到 48 小时之间的数字。")
+            return
+        if not self._commit_config(cfg):
+            return
+        env = script_env(cfg, include_llm=True)
         # 清空旧日志，便于阅读
         try:
             open(os.path.join(wd, "run.log"), "w", encoding="utf-8").close()
@@ -691,7 +819,9 @@ class App:
             start_text = sel
         try:
             cmd = self_base_cmd() + ["--run-watch", phase, str(hours)]
-            if start_text:
+            if self.selected_chapters:
+                cmd += ["--chapter-ids", ",".join(self.selected_chapters)]
+            elif start_text:
                 cmd += ["--start-text", start_text]
             self.proc = subprocess.Popen(cmd,
                                          env=env, cwd=wd,
@@ -730,19 +860,21 @@ class App:
     # ---- 定时刷新
     def _tick_status(self):
         try:
-            wd = self.vars["workdir"].get().strip() or self.cfg["workdir"]
+            cfg = self._cfg_from_ui()
+            wd = cfg["workdir"]
             alive = self.proc is not None and self.proc.poll() is None
             if alive:
                 self.lb_proc.configure(text="进程：运行中（pid %s）" % self.proc.pid)
             else:
                 self.lb_proc.configure(text="进程：未运行")
-            st = read_state(wd)
+            st = read_state(wd, config_course_key(cfg))
             req = len(st.get("required_done") or [])
             ele = len(st.get("elective_done") or [])
+            other = len(st.get("other_done") or [])
             fail = len(st.get("failed") or [])
             pend = len(st.get("pending_verify") or [])
             self.lb_prog.configure(
-                text=f"已完成章节：必修 {req} / 选修 {ele} / 未确认 {pend} / 失败 {fail}")
+                text=f"已完成章节：必修 {req} / 选修 {ele} / 其他 {other} / 未确认 {pend} / 失败 {fail}")
             tail = tail_log(wd, 200)
             lines = [x for x in tail.splitlines() if x.strip()]
             cur = ""
@@ -752,8 +884,11 @@ class App:
                     break
             self.lb_cur.configure(text="当前：" + (cur[:90] if cur else "-"))
             if not alive and self.proc is not None:
+                self.proc = None
                 self.btn_start.configure(state="normal")
                 self.btn_stop.configure(state="disabled")
+                if lines and "等待人工核对" in lines[-1]:
+                    self.status.set("等待人工核对，请在专用浏览器中处理")
             self._set_out(self.logview, "\n".join(lines[-18:]), append=False)
         except Exception:
             pass
@@ -769,6 +904,18 @@ class App:
                     self.lb_login.configure(text=text)
                 elif kind == "status":
                     self.status.set(text)
+                elif kind == "api":
+                    self.api_status.set(text)
+                    self.api_test.configure(state="normal")
+                elif kind == "course":
+                    self._apply_course_params(*text)
+                elif kind == "scraped":
+                    self.scraping = False
+                    self.btn_init.configure(state="normal")
+                    if text:
+                        self.refresh_chapters()
+                    else:
+                        self.status.set("章节抓取失败")
         except queue.Empty:
             pass
         self.root.after(200, self._tick_msgq)

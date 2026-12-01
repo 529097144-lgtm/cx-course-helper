@@ -9,37 +9,25 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 import cdp
 import llm
 
-LAST_PROMPT = None
 OCR_PS1 = os.environ.get("DSH_CX_OCR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr.ps1")
-WORK = os.path.dirname(os.path.abspath(__file__))
-SHOTS = os.path.join(WORK, "shots")
 
 
 def _ocr_image(path):
-    lines = []
-    for attempt in range(3):
-        try:
-            os.makedirs(SHOTS, exist_ok=True)
-            if not os.path.exists(OCR_PS1):
-                return []
-            out = os.path.join(SHOTS, "_ocr_out.txt")
-            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                            "-File", OCR_PS1, "-Path", path, "-OutFile", out],
-                           capture_output=True, timeout=180)
-            for line in open(out, encoding="utf-8"):
-                parts = line.rstrip("\n").split("\t")
-                if len(parts) >= 2 and parts[0] == "LINE":
-                    lines.append(parts[1])
-            if lines:
-                return lines
-        except Exception:
-            time.sleep(1.0)
-    return lines
+    out = path + ".txt"
+    try:
+        subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", OCR_PS1, "-Path", path, "-LangTag", "zh-Hans-CN", "-OutFile", out],
+                       capture_output=True, check=True, timeout=45)
+        with open(out, encoding="utf-8-sig") as file:
+            return [line.rstrip("\n").split("\t", 2)[1] for line in file if line.startswith("LINE\t")]
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise llm.LLMError("题目 OCR 失败，请检查 Windows 中文 OCR 组件") from exc
 
 
 # 统一的 JS 包装：拿到最内层 quiz document，然后执行 body（body 里可用 DOC/WIN）
@@ -88,6 +76,7 @@ def get_questions(page):
       kind: fills.length ? 'fill' : (lis.length ? 'choice' : 'unknown'),
       fills: fills,
       stem: stemEl ? stemEl.innerText.trim() : '',
+      encrypted: !!(q.closest('.font-cxsecret') || q.querySelector('.font-cxsecret')),
       opts: lis.map(function(li, j) {
         const inp = li.querySelector('input');
         const lbl = li.querySelector('label');
@@ -101,7 +90,7 @@ def get_questions(page):
           text: aft ? aft.innerText.trim() : (li.innerText || '').trim(),
           checked: inp ? !!inp.checked : false
         };
-      })
+      }).filter(o => o.type === 'radio' || o.type === 'checkbox')
     };
   });
 """
@@ -136,7 +125,7 @@ def set_fill_value(page, qidx, input_idx, text):
       el.dispatchEvent(new Event('change', {bubbles: true}));
       el.dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));
       return {ok: true, len: (el.value || '').length};
-    """ % (qidx, input_idx, repr(text), repr(text))
+    """ % (qidx, input_idx, json.dumps(text), json.dumps(text))
     return page.eval(js(body))
 
 
@@ -170,66 +159,64 @@ def iframe_pos(page):
     """)
 
 
-def ocr_quiz(page, tag="quiz"):
-    """把 quiz 区域分片截取并 OCR，返回 (路径, 文本行列表)。"""
-    # tag 里可能含 /（如 1.4.2/q1），直接拼文件名会变成多级目录写不进去
-    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(tag)) or "quiz"
-    os.makedirs(SHOTS, exist_ok=True)
-    try:
-        page.eval("window.scrollTo(0, 0); 'ok'")
-    except Exception:
-        pass
+def ocr_quiz(page):
+    """截取测验区域并在本机识别，临时文件用完即清理。"""
+    page.eval("window.scrollTo(0, 0)")
     time.sleep(0.4)
     pos = iframe_pos(page)
+    if not pos or pos["w"] <= 0 or pos["h"] <= 0:
+        raise llm.LLMError("无法定位待识别的题目区域")
+    if pos["h"] > 12_000 or pos["w"] > 3_000:
+        raise llm.LLMError("待识别的题目区域过大")
     x = max(0, pos["x"])
     y = max(0, pos["y"])
-    w = pos["w"]
-    h = min(pos["h"], 4200)
+    height = pos["h"]
     lines = []
-    part = 620
-    y0 = 0
-    first_path = None
-    while y0 < h:
-        ph = min(part, h - y0)
-        try:
+    with tempfile.TemporaryDirectory(prefix="cx-ocr-") as folder:
+        for offset in range(0, int(height) + 1, 620):
+            part_height = min(620, height - offset)
+            if part_height <= 0:
+                break
             shot = page.send("Page.captureScreenshot", {
                 "format": "png",
                 "captureBeyondViewport": True,
-                "clip": {"x": x, "y": y + y0, "width": w, "height": ph, "scale": 2}})
-        except Exception:
-            break
-        path = os.path.join(SHOTS, f"{safe}_{int(time.time())}_{y0}.png")
-        if first_path is None:
-            first_path = path
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(base64.b64decode(shot["result"]["data"]))
-        except Exception as e:
-            print(f"截图写入失败：{path}: {e}", file=sys.stderr)
-            y0 += ph
-            continue
-        lines.extend(_ocr_image(path))
-        y0 += ph
-    return first_path, lines
+                "clip": {"x": x, "y": y + offset, "width": pos["w"], "height": part_height, "scale": 2}})
+            encoded = shot.get("result", {}).get("data")
+            if not encoded:
+                raise llm.LLMError("OCR 截图失败")
+            path = os.path.join(folder, f"{offset}.png")
+            with open(path, "wb") as file:
+                file.write(base64.b64decode(encoded))
+            lines.extend(_ocr_image(path))
+    if not lines:
+        raise llm.LLMError("OCR 未读到题目文字")
+    return lines
 
 
-def build_quiz_prompt(questions, ocr_lines):
-    parts = ["以下是 OCR 出的测验原文（可能有小错，供理解题干）：\n" + "\n".join(ocr_lines) + "\n"]
-    parts.append("题目与选项（选项文字来自网页，可靠）：")
+def _option_label(option):
+    label = option["label"].strip().upper()
+    if option["value"].lower() in ("true", "false"):
+        return "对" if option["value"].lower() == "true" else "错"
+    return label
+
+
+def build_quiz_prompt(questions, ocr_lines, previous):
+    parts = []
+    if ocr_lines:
+        parts.append("以下是页面 OCR 文本，按题号对应加密题目：\n" + "\n".join(ocr_lines))
     for q in questions:
-        parts.append(f"\n第{q['idx']+1}题 题干(网页文字是加密字体乱码，请以上面的 OCR 原文为准)：{q['stem']}")
-        if q.get("kind") == "fill":
-            n = len(q.get("fills") or [])
-            parts.append(f"  （填空/简答题：共 {n} 个空，按空顺序给答案，每空一个字符串，如 [\"答案1\", \"答案2\"]；简答写要点即可）")
-            continue
-        for o in q["opts"]:
-            parts.append(f"  {o['label']} {o['text']}")
-        if all(o["type"] == "radio" and o["label"] in ("对", "错") for o in q["opts"]):
-            parts.append("  （判断题：答案写 对/错）")
-    parts.append("\n请给出每题答案，只输出 JSON 数组。")
+        no = q["idx"] + 1
+        stem = "请参照 OCR 同题号文本" if q.get("encrypted") else q["stem"]
+        parts.append(f"第{no}题：{stem}")
+        if q["kind"] == "fill":
+            parts.append(f"填空或简答，共 {len(q['fills'])} 个输入框，每个输入框对应一个字符串。")
+        else:
+            parts.extend(f"{_option_label(o)} {o['text']}" for o in q["opts"])
+            parts.append("多选" if q["opts"][0]["type"] == "checkbox" else "单选或判断")
+        if no in previous:
+            parts.append(f"上一轮测验未通过，本题当时填写：{json.dumps(previous[no], ensure_ascii=False)}")
+    parts.append("仅回答上面列出的题号。无法确定时将该题答案写成空数组。")
     return "\n".join(parts)
-
 
 
 def option_screen_pos(page, qidx, opt_idx):
@@ -269,9 +256,9 @@ def real_click(page, x, y):
 
 def _option_checked(page, qidx, opt_idx):
     qs = get_questions(page)
-    if qidx < len(qs) and opt_idx < len(qs[qidx]["opts"]):
-        return bool(qs[qidx]["opts"][opt_idx]["checked"])
-    return None
+    if not isinstance(qs, list) or qidx >= len(qs):
+        return None
+    return next((bool(o["checked"]) for o in qs[qidx]["opts"] if o["j"] == opt_idx), None)
 
 
 def click_option_real(page, qidx, opt_idx, want=None):
@@ -320,80 +307,110 @@ def click_option_real(page, qidx, opt_idx, want=None):
     return {"checked": _option_checked(page, qidx, opt_idx), "err": "not reached", "want": target}
 
 
-def solve_quiz(page, tag="quiz"):
-    """读题+作答（不提交）。返回 (ok, info)。"""
-    if not chain_ok(page).get("ok"):
-        return False, f"no quiz chain: {chain_ok(page)}"
-    questions = get_questions(page)
-    if not questions:
-        return False, "no questions"
-    shot_path, ocr_lines = ocr_quiz(page, tag)
-    prompt = build_quiz_prompt(questions, ocr_lines)
-    answers = llm.answer_quiz(prompt)
-    ans_map = {}
-    for a in answers:
-        ans_map[int(a["no"])] = [str(x).strip() for x in a["ans"]]
-    clicked = []
-    global LAST_PROMPT
-    LAST_PROMPT = prompt
-    for q in questions:
-        target = ans_map.get(q["idx"] + 1, [])
-        if q.get("kind") == "fill":
-            answers = [str(x).strip() for x in target if str(x).strip()]
-            for j, ans in enumerate(answers[:len(q.get("fills") or [])]):
-                try:
-                    r = set_fill_value(page, q["idx"], j, ans)
-                    clicked.append((q["idx"] + 1, f"fill{j+1}", r))
-                except Exception as e:
-                    clicked.append((q["idx"] + 1, f"fill{j+1}", str(e)))
+def _answer_plan(questions, answers):
+    """校验全量答案，再生成按题号寻址的填写计划。"""
+    by_no = {q["idx"] + 1: q for q in questions}
+    plan = {}
+    for row in answers:
+        if not isinstance(row, dict) or type(row.get("no")) is not int:
+            raise ValueError("题号须为整数")
+        no, choices = row["no"], row.get("ans")
+        if no not in by_no or no in plan or not isinstance(choices, list):
+            raise ValueError(f"第 {no} 题的题号重复、超出范围或答案格式有误")
+        if not choices or any(not isinstance(choice, str) or not choice.strip() for choice in choices):
+            raise ValueError(f"第 {no} 题缺少有效答案")
+        q = by_no[no]
+        choices = [choice.strip() for choice in choices]
+        if q["kind"] == "fill":
+            if len(choices) != len(q["fills"]):
+                raise ValueError(f"第 {no} 题的答案数量与输入框数量不同")
+            plan[no] = choices
             continue
-        for t in target:
-            t = t.strip().upper()
-            for o in q["opts"]:
-                if o["type"] == "radio":
-                    match = (o["label"] == t) or (o["value"] == "true" and t in ("对", "TRUE", "T")) or (
-                        o["value"] == "false" and t in ("错", "FALSE", "F"))
-                else:
-                    match = (o["label"].upper() == t)
-                if match:
-                    r = click_option_real(page, q["idx"], o["j"], want=True)
-                    clicked.append((q["idx"] + 1, o["label"], r))
-                    break
-    time.sleep(0.8)
-    # 校验每题所选与答案一致；不一致就补点/取消
-    for attempt in range(3):
-        after = get_questions(page)
-        bad = []
-        for q in after:
-            want = set(x.upper() for x in ans_map.get(q["idx"] + 1, []))
-            sel = set()
-            for o in q["opts"]:
-                if o["checked"]:
-                    sel.add(o["label"].upper() if o["type"] != "radio" else o["value"])
-            if q["opts"] and all(o["type"] == "radio" and o["label"] in ("对", "错") for o in q["opts"]):
-                want = set(("TRUE" if x in ("对", "对的对") else "FALSE") for x in want)
-            if want != sel:
-                bad.append((q["idx"], want, sel))
-        if not bad:
-            break
-        for qidx, want, sel in bad:
-            q = after[qidx]
-            for o in q["opts"]:
-                key = o["label"].upper() if o["type"] != "radio" else o["value"].upper()
-                should = key in want
-                if o["checked"] != should:
-                    click_option_real(page, qidx, o["j"], want=should)
-                    time.sleep(0.3)
-        time.sleep(0.6)
-    after = get_questions(page)
-    def _q_answered(q):
-        if q.get("kind") == "fill":
-            return any((f.get("value") or "").strip() for f in (q.get("fills") or []))
-        return any(o["checked"] for o in q["opts"])
+        labels = {_option_label(o): o["j"] for o in q["opts"]}
+        aliases = {"TRUE": "对", "FALSE": "错"} if set(labels) == {"对", "错"} else {}
+        normalized = [aliases.get(choice.upper(), choice.upper()) for choice in choices]
+        if (any(choice not in labels for choice in normalized)
+                or len(set(normalized)) != len(normalized)
+                or (q["opts"][0]["type"] == "radio" and len(normalized) != 1)):
+            raise ValueError(f"第 {no} 题的选项或数量无效")
+        plan[no] = {labels[choice] for choice in normalized}
+    missing = sorted(by_no.keys() - plan.keys())
+    if missing:
+        raise ValueError(f"模型漏答题号 {missing}")
+    return plan
 
-    missing = [q["idx"] + 1 for q in after if not _q_answered(q)]
-    return True, {"shot": shot_path, "answers": answers, "clicked": clicked, "missing": missing,
-                  "questions": after}
+
+def _question_layout(q):
+    return (q["idx"], q["stem"], q["kind"], len(q["fills"]),
+            [(o["j"], o["type"], o["value"], o["label"], o["text"]) for o in q["opts"]])
+
+
+def current_answers(questions):
+    return {
+        q["idx"] + 1: ([f["value"] for f in q["fills"]] if q["kind"] == "fill"
+                       else [_option_label(o) for o in q["opts"] if o["checked"]])
+        for q in questions
+    }
+
+
+def solve_quiz(page, tag="quiz", *, only=None, previous=None):
+    """读取、填写并复核模型答案。由调用者决定是否提交。"""
+    questions = get_questions(page)
+    if not isinstance(questions, list) or not questions:
+        return False, "未读到测验题目"
+    targets = questions if only is None else [q for q in questions if q["idx"] in only]
+    if not targets or (only is not None and {q["idx"] for q in targets} != only):
+        return False, "错题与当前页面的题号不匹配"
+    for q in targets:
+        labels = [_option_label(o) for o in q["opts"]]
+        if (q["kind"] == "unknown" or (not q["stem"] and not q.get("encrypted"))
+                or (q["kind"] == "choice" and (not labels or "" in labels
+                                               or len(labels) != len(set(labels))))):
+            return False, f"无法识别第 {q['idx'] + 1} 题的题干或选项"
+    try:
+        lines = ocr_quiz(page) if any(q.get("encrypted") for q in targets) else []
+        prompt = build_quiz_prompt(targets, lines, previous or {})
+        plan = llm.answer_quiz(prompt, validate=lambda answers: _answer_plan(targets, answers))
+    except llm.LLMError as exc:
+        return False, str(exc)
+    layout = [_question_layout(q) for q in questions]
+    current = get_questions(page)
+    if not isinstance(current, list) or [_question_layout(q) for q in current] != layout:
+        return False, "答题期间题目已变化"
+    before = current_answers(current)
+    for q in current:
+        no = q["idx"] + 1
+        if no not in plan:
+            continue
+        want = plan[no]
+        if q["kind"] == "fill":
+            for f, answer in zip(q["fills"], want):
+                if f["value"].strip() != answer:
+                    set_fill_value(page, q["idx"], f["j"], answer)
+        else:
+            for o in q["opts"]:
+                selected = o["j"] in want
+                if (selected or o["type"] == "checkbox") and bool(o["checked"]) != selected:
+                    click_option_real(page, q["idx"], o["j"], want=selected)
+    current = get_questions(page)
+    if not isinstance(current, list) or [_question_layout(q) for q in current] != layout:
+        return False, "填写期间题目已变化"
+    after = current_answers(current)
+    missing = []
+    for q in current:
+        no = q["idx"] + 1
+        want = plan.get(no)
+        if want is None:
+            verified = after[no] == before[no] and all(after[no]) and bool(after[no])
+        elif q["kind"] == "fill":
+            verified = [f["value"].strip() for f in q["fills"]] == want
+        else:
+            verified = {o["j"] for o in q["opts"] if o["checked"]} == want
+        if not verified:
+            missing.append(no)
+    if missing:
+        return False, f"以下题目的填写结果未通过复核：{missing}"
+    return True, {"answers": after, "missing": [], "changed": before != after}
 
 
 def _find_submit_pos(page):

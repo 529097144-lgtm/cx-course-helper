@@ -4,6 +4,7 @@ import json
 import os
 import time
 import urllib.request
+from urllib.parse import urlsplit
 
 PORT = int(os.environ.get("DSH_CX_CDP_PORT", "9222"))
 
@@ -14,7 +15,8 @@ except Exception:
 
 
 def _http_json(path):
-    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=8) as r:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"http://127.0.0.1:{PORT}{path}", timeout=8) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -40,12 +42,17 @@ class Page:
         if not t:
             raise RuntimeError("no matching page target")
         self.target = t
+        endpoint = t["webSocketDebuggerUrl"]
+        address = urlsplit(endpoint)
+        if (address.scheme != "ws" or address.hostname not in ("localhost", "127.0.0.1", "::1")
+                or address.port != PORT or address.username is not None):
+            raise RuntimeError("调试连接的地址不是当前本机端口")
         try:
             # Chromium 新版默认拒绝带 Origin 的 DevTools WebSocket（403 Forbidden）；
             # suppress_origin 让 websocket-client 根本不发 Origin，就不再需要 --remote-allow-origins
-            self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=30, suppress_origin=True)
+            self.ws = websocket.create_connection(endpoint, timeout=30, suppress_origin=True)
         except TypeError:
-            self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], timeout=30)
+            self.ws = websocket.create_connection(endpoint, timeout=30)
         self._id = 0
         self.send("Page.enable")
         self.send("Runtime.enable")
