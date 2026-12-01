@@ -4,6 +4,7 @@ import json
 import time
 
 import llm
+from quiz_choices import choice_candidates
 
 JS_STATE = """
 (() => {
@@ -18,7 +19,8 @@ JS_STATE = """
       const tk = vd.querySelector('.tkTopic');
       if (!tk) continue;
       const submit = vd.querySelector('#videoquiz-submit');
-      const visible = submit && submit.getBoundingClientRect().width > 0;
+      const visible = submit && submit.getBoundingClientRect().width > 0 &&
+        vd.defaultView.getComputedStyle(submit).visibility === 'visible';
       if (!visible) continue;
       const title = (tk.querySelector('.tkTopic_title') || {}).innerText || '';
       const q = (tk.querySelector('.tkItem_title') || {}).innerText || '';
@@ -67,7 +69,9 @@ JS_SUBMIT = """
     const vf = l1.contentDocument.querySelectorAll('iframe.ans-insertvideo-online')[__FRAME__];
     const vd = vf.contentDocument;
     const btn = vd.querySelector('#videoquiz-submit');
-    if (!btn) return 'no submit';
+    if (!btn || btn.closest('[disabled], [aria-disabled="true"], [inert]') ||
+        !btn.getClientRects().length || vd.defaultView.getComputedStyle(btn).visibility !== 'visible' ||
+        vd.defaultView.getComputedStyle(btn).pointerEvents === 'none') return 'no submit';
     btn.click();
     return 'clicked';
   } catch (e) { return 'err ' + e.message; }
@@ -155,6 +159,14 @@ def handle_popup(page, log=print, *, max_attempts=3):
     if type(frame) is not int or frame < 0:
         raise llm.LLMError("无法定位视频弹题")
     log(f"检测到视频弹题（{st['type']}）")
+    use_api = llm.has_quiz_api()
+    if not use_api:
+        options = st["options"]
+        types = {option.get("type") for option in options}
+        if types not in ({"radio"}, {"checkbox"}):
+            raise llm.LLMError("无法识别视频弹题的选项，请手动作答")
+        candidates = choice_candidates(range(len(options)), multiple=types == {"checkbox"}, all_first=True)
+        log("未配置 API Key，使用本地答题")
     previous = None
     reason = "未完成视频弹题"
     for attempt in range(max_attempts):
@@ -164,7 +176,13 @@ def handle_popup(page, log=print, *, max_attempts=3):
             log(f"视频弹题第 {attempt + 1}/{max_attempts} 次尝试，上次结果：{reason}")
             time.sleep(0.8)
         try:
-            indices = answer_via_llm(st, previous=previous)
+            if use_api:
+                indices = answer_via_llm(st, previous=previous)
+            else:
+                candidate = next(candidates, None)
+                if candidate is None:
+                    raise llm.LLMError("视频弹题可尝试的选项已用完")
+                indices = list(candidate)
         except llm.LLMError as exc:
             reason = str(exc)
             continue

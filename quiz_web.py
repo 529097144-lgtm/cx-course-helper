@@ -14,15 +14,27 @@ import time
 
 import cdp
 import llm
+from quiz_choices import choice_candidates
 
-OCR_PS1 = os.environ.get("DSH_CX_OCR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr.ps1")
+OCR_NAME = "mac_ocr.js" if sys.platform == "darwin" else "ocr.ps1"
+OCR_SCRIPT = os.environ.get("DSH_CX_OCR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), OCR_NAME)
 
 
 def _ocr_image(path):
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", OCR_SCRIPT, path],
+                                    capture_output=True, encoding="utf-8", timeout=45, check=True)
+            lines = json.loads(result.stdout)
+            if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
+                raise ValueError("invalid OCR output")
+            return lines
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise llm.LLMError("macOS Vision 文字识别失败") from exc
     out = path + ".txt"
     try:
         subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                        "-File", OCR_PS1, "-Path", path, "-LangTag", "zh-Hans-CN", "-OutFile", out],
+                        "-File", OCR_SCRIPT, "-Path", path, "-LangTag", "zh-Hans-CN", "-OutFile", out],
                        capture_output=True, check=True, timeout=45)
         with open(out, encoding="utf-8-sig") as file:
             return [line.rstrip("\n").split("\t", 2)[1] for line in file if line.startswith("LINE\t")]
@@ -353,25 +365,61 @@ def current_answers(questions):
     }
 
 
-def solve_quiz(page, tag="quiz", *, only=None, previous=None):
-    """读取、填写并复核模型答案。由调用者决定是否提交。"""
+def _local_answer_plan(questions, rejected, *, has_marks):
+    rows = []
+    for q in questions:
+        no = q["idx"] + 1
+        if q["kind"] == "fill":
+            values = [field["value"].strip() for field in q["fills"]]
+            rejected_text = has_marks and any(
+                values == [value.strip() for value in answers.get(no, [])] for answers in rejected)
+            if not values or not all(values) or rejected_text:
+                raise ValueError(f"第 {no} 题是填空或简答，请手动填写")
+        else:
+            seen = {frozenset(answers[no]) for answers in rejected if answers.get(no)}
+            options = q["opts"]
+            multiple = options[0]["type"] == "checkbox"
+            selected = tuple(_option_label(o) for o in options if o["checked"])
+            valid = bool(selected) and (multiple or len(selected) == 1)
+            if valid and frozenset(selected) not in seen:
+                values = selected
+            else:
+                labels = [_option_label(o) for o in options]
+                values = next((candidate for candidate in choice_candidates(labels, multiple=multiple)
+                               if frozenset(candidate) not in seen), None)
+                if values is None:
+                    if has_marks or not valid:
+                        raise ValueError(f"第 {no} 题可尝试的选项已用完")
+                    values = selected
+        rows.append({"no": no, "ans": list(values)})
+    return _answer_plan(questions, rows)
+
+
+def solve_quiz(page, tag="quiz", *, only=None, previous=None, earlier_answers=None):
+    """读取、填写并复核答案。由调用者决定是否提交。"""
     questions = get_questions(page)
     if not isinstance(questions, list) or not questions:
         return False, "未读到测验题目"
     targets = questions if only is None else [q for q in questions if q["idx"] in only]
     if not targets or (only is not None and {q["idx"] for q in targets} != only):
         return False, "错题与当前页面的题号不匹配"
+    use_api = earlier_answers is None and llm.has_quiz_api()
     for q in targets:
         labels = [_option_label(o) for o in q["opts"]]
-        if (q["kind"] == "unknown" or (not q["stem"] and not q.get("encrypted"))
+        if (q["kind"] == "unknown" or (use_api and not q["stem"] and not q.get("encrypted"))
                 or (q["kind"] == "choice" and (not labels or "" in labels
-                                               or len(labels) != len(set(labels))))):
+                                               or len(labels) != len(set(labels))
+                                               or len({o["type"] for o in q["opts"]}) != 1))):
             return False, f"无法识别第 {q['idx'] + 1} 题的题干或选项"
     try:
-        lines = ocr_quiz(page) if any(q.get("encrypted") for q in targets) else []
-        prompt = build_quiz_prompt(targets, lines, previous or {})
-        plan = llm.answer_quiz(prompt, validate=lambda answers: _answer_plan(targets, answers))
-    except llm.LLMError as exc:
+        if use_api:
+            lines = ocr_quiz(page) if any(q.get("encrypted") for q in targets) else []
+            prompt = build_quiz_prompt(targets, lines, previous or {})
+            plan = llm.answer_quiz(prompt, validate=lambda answers: _answer_plan(targets, answers))
+        else:
+            plan = _local_answer_plan(targets, [*(earlier_answers or []), previous or {}],
+                                      has_marks=only is not None)
+    except (llm.LLMError, ValueError) as exc:
         return False, str(exc)
     layout = [_question_layout(q) for q in questions]
     current = get_questions(page)

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""极简 CDP 客户端：连到 Edge 的 9222 端口，操作一个 page target。"""
+"""通过本机调试端口连接专用 Chromium 浏览器。"""
 import json
 import os
 import time
 import urllib.request
 from urllib.parse import urlsplit
 
-PORT = int(os.environ.get("DSH_CX_CDP_PORT", "9222"))
+PORT = int(os.environ.get("DSH_CX_CDP_PORT", "9233"))
 
 try:
     import websocket

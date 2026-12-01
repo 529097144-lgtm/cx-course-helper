@@ -2,6 +2,7 @@
 """章节测验的答题、结果确认和错题重答。"""
 import time
 
+import llm
 import quiz_web
 
 
@@ -176,7 +177,7 @@ def _wrong_indices(page):
 
 
 def do_quiz_smart(page, tag="", max_attempts=3, log=None, *, review_on_error=False):
-    """自动重试模型或明确被拒绝的答卷，或在异常时交给用户处理。"""
+    """按已配置的答题方式尝试测验，并等待平台给出结果。"""
     log = log or (lambda message: None)
     attempts = 1 if review_on_error else max_attempts
     text = page_state_text(page)
@@ -184,6 +185,9 @@ def do_quiz_smart(page, tag="", max_attempts=3, log=None, *, review_on_error=Fal
     rejected = _is_failed(text) or (score is not None and score < 60)
     if not rejected and ("已完成" in text or score is not None):
         return True, score, "平台已确认结果"
+    earlier_answers = None if llm.has_quiz_api() else []
+    if earlier_answers is not None:
+        log(f"{tag} 未配置 API Key，使用本地答题")
     wrong = _wrong_indices(page)
     previous = None
     if rejected or wrong:
@@ -199,11 +203,15 @@ def do_quiz_smart(page, tag="", max_attempts=3, log=None, *, review_on_error=Fal
         if attempt:
             log(f"{tag} 测验第 {attempt + 1}/{attempts} 次尝试，上次结果：{reason}")
             time.sleep(0.8)
-        ok, info = quiz_web.solve_quiz(page, tag=tag, only=wrong, previous=previous)
+        ok, info = quiz_web.solve_quiz(page, tag=tag, only=wrong, previous=previous,
+                                       earlier_answers=earlier_answers)
         if not ok:
             reason = str(info)
             continue
-        if previous is not None and previous == info["answers"]:
+        if earlier_answers is not None and info["answers"] in [*earlier_answers, previous]:
+            reason = "当前答卷没有可用的新答案"
+            continue
+        if earlier_answers is None and previous == info["answers"]:
             reason = "AI 返回了和上次相同的答案"
             continue
         if not click_submit(page):
@@ -223,6 +231,8 @@ def do_quiz_smart(page, tag="", max_attempts=3, log=None, *, review_on_error=Fal
         if attempt + 1 == attempts:
             break
         wrong = _wrong_indices(page)
+        if earlier_answers is not None and previous is not None:
+            earlier_answers.append(previous)
         previous = info["answers"]
         dismiss_modal(page)
     return False, score, reason if review_on_error else f"测验尝试结束：{reason}"

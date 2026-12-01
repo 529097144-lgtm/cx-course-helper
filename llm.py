@@ -3,8 +3,12 @@
 import json
 import os
 import re
+import ssl
+import subprocess
+import sys
 import urllib.error
 import urllib.request
+from functools import lru_cache
 from urllib.parse import urlsplit, urlunsplit
 
 CRED = os.environ.get("DSH_CX_CRED") or os.path.join(os.path.expanduser("~"), ".dsh", ".credentials.yaml")
@@ -33,6 +37,23 @@ def _read_key(name):
     return None
 
 
+def _configured_key(base, key_name):
+    key = os.environ.get("DSH_CX_LLM_KEY")
+    if key is None:
+        try:
+            use_legacy_key = completion_url(base) == completion_url(DEFAULT_BASE)
+        except LLMError:
+            use_legacy_key = False
+        if use_legacy_key:
+            key = _read_key(key_name)
+    return (key or "").strip()
+
+
+def has_quiz_api():
+    base = os.environ.get("DSH_CX_LLM_BASE") or DEFAULT_BASE
+    return bool(_configured_key(base, "DEEPSEEK_API_KEY"))
+
+
 def completion_url(base):
     try:
         url = urlsplit(base.strip())
@@ -49,13 +70,24 @@ def completion_url(base):
     return urlunsplit((url.scheme, url.netloc, path, "", ""))
 
 
+@lru_cache
+def _mac_tls_context():
+    context = ssl.create_default_context()
+    if not context.get_ca_certs():
+        roots = subprocess.run(
+            ["/usr/bin/security", "find-certificate", "-a", "-p",
+             "/System/Library/Keychains/SystemRootCertificates.keychain"],
+            capture_output=True, encoding="utf-8", timeout=15, check=True,
+        )
+        context.load_verify_locations(cadata=roots.stdout)
+    return context
+
+
 def chat(messages, model=None, base=None, key_name="DEEPSEEK_API_KEY",
          timeout=60, temperature=0.2, *, key=None, max_tokens=2000):
     endpoint = completion_url(base or os.environ.get("DSH_CX_LLM_BASE") or DEFAULT_BASE)
     if key is None:
-        key = os.environ.get("DSH_CX_LLM_KEY")
-        if key is None and endpoint == completion_url(DEFAULT_BASE):
-            key = _read_key(key_name)
+        key = _configured_key(endpoint, key_name)
     key = (key or "").strip()
     if not key:
         raise LLMError("请在「API 设置」页填写并保存 API Key")
@@ -75,6 +107,8 @@ def chat(messages, model=None, base=None, key_name="DEEPSEEK_API_KEY",
     if urlsplit(endpoint).hostname in ("localhost", "127.0.0.1", "::1"):
         handlers.append(urllib.request.ProxyHandler({}))
     try:
+        if req.type == "https" and sys.platform == "darwin":
+            handlers.append(urllib.request.HTTPSHandler(context=_mac_tls_context()))
         with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as response:
             data = json.loads(response.read(4_000_000))
         choice = data["choices"][0]
@@ -96,6 +130,8 @@ def chat(messages, model=None, base=None, key_name="DEEPSEEK_API_KEY",
         raise LLMError(f"API 请求失败（HTTP {code}），请检查接口地址和模型名称") from None
     except (OSError, TimeoutError):
         raise LLMError("连接 API 失败或超时，请检查网络和接口地址") from None
+    except subprocess.SubprocessError:
+        raise LLMError("无法读取 macOS 系统根证书") from None
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         raise LLMError("API 返回的内容与 OpenAI Chat Completions 格式不兼容") from None
 

@@ -6,27 +6,14 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cdp
-from chapter_catalog import chapter_rows, course_key_from_url, save_catalog
+from chapter_catalog import chapter_rows, course_key_from_url
+from platform_progress import CATALOG_JS, save_scanned_catalog, sync_catalog
 
 WORK = os.environ.get("DSH_CX_WORKDIR") or os.path.dirname(os.path.abspath(__file__))
 HOME_URL = os.environ.get("DSH_CX_COURSE_HOME") or ""
 CHECK_URL = os.environ.get("DSH_CX_CHECK_URL") or ""
 
-SCRAPE_JS = r"""
-(() => {
-  const tree = document.getElementById('coursetree');
-  if (!tree) return {err: 'no tree'};
-  const out = [];
-  tree.querySelectorAll('h4,h5').forEach(function(el){
-    const id = (el.id||'').replace(/^cur/, '');
-    if (!/^\d+$/.test(id)) return;
-    let txt = (el.innerText||'').replace(/\s+/g,' ').trim();
-    txt = txt.replace(/^\d+\s+/, '');   // 去掉「未完成任务点数」前缀
-    out.push({chapterId: id, text: txt, tag: el.tagName});
-  });
-  return {data: out, h4: tree.querySelectorAll('h4').length, h5: tree.querySelectorAll('h5').length};
-})()
-"""
+SCRAPE_JS = CATALOG_JS
 
 EXPAND_JS = r"""
 (() => {
@@ -102,9 +89,9 @@ def _wait_tree(p, seconds):
     best = None
     while time.time() < end:
         r = _scrape(p)
-        if r and r.get("h4"):
+        if r and r.get("data"):
             best = r
-            if r.get("h5"):
+            if r.get("h5") or not r.get("h4"):
                 return r
         time.sleep(1.0)
     return best
@@ -208,9 +195,32 @@ def main():
     if course_key_from_url(p.eval("location.href")) != key:
         print("WRONG_COURSE|抓取期间页面切换到了其他课程，请重新抓取")
         return 4
-    save_catalog(WORK, key, data)
-    print(f"OK 已抓取当前课程 {len(data)} 节")
+    count = save_scanned_catalog(WORK, key, data)
+    print(f"OK 已抓取 {len(data)} 节，读到 {count} 条平台进度")
     return 0
+
+
+def sync_main():
+    key = course_key_from_url(CHECK_URL)
+    if not key:
+        print("SYNC_FAIL|请先读取课程参数")
+        return 4
+    targets = [t for t in cdp.list_targets() if t.get("type") == "page"
+               and course_key_from_url(t.get("url")) == key]
+    if not targets:
+        print("SYNC_FAIL|请在专用浏览器打开这门课的章节页")
+        return 4
+    for target in targets:
+        page = cdp.Page(target=target)
+        try:
+            count = sync_catalog(page, WORK, key)
+        finally:
+            page.close()
+        if count:
+            print(f"SYNC_OK|已同步 {count} 条平台进度")
+            return 0
+    print("SYNC_FAIL|目录未显示可识别的进度标记，请在浏览器打开或刷新课程目录")
+    return 2
 
 
 if __name__ == "__main__":
