@@ -2,6 +2,7 @@
 import tkinter as tk
 from tkinter import font, scrolledtext, ttk
 
+from accounts import DEFAULT_ACCOUNT
 from edition import IS_LIGHT
 
 if IS_LIGHT:
@@ -69,6 +70,10 @@ class CourseProgress(tk.Canvas):
 
 NAV_PATHS = {
     "course": (((3, 3), (14, 3), (14, 14), (3, 14), (3, 3)), ((6, 7), (11, 7)), ((6, 10), (11, 10))),
+    "accounts": (((5, 3), (8, 3), (9, 5), (8, 7), (5, 7), (4, 5), (5, 3)),
+                 ((2, 14), (2, 12), (5, 10), (8, 10), (11, 12), (11, 14)),
+                 ((11, 4), (13, 4), (14, 6), (13, 8), (11, 8)),
+                 ((13, 10), (15, 12), (15, 14))),
     "connect": (((2, 4), (15, 4), (15, 12), (2, 12), (2, 4)), ((6, 15), (11, 15)), ((8, 12), (8, 15))),
     "api": (((5, 5), (2, 8), (5, 11)), ((12, 5), (15, 8), (12, 11)), ((10, 3), (7, 13))),
     "logs": (((4, 2), (12, 2), (14, 4), (14, 15), (4, 15), (4, 2)), ((7, 7), (11, 7)), ((7, 11), (11, 11))),
@@ -92,7 +97,7 @@ def nav_icon(parent, key):
 class DesktopView:
     def _build(self):
         root = self.root
-        root.title(f"CXHelper · {self.edition_label}")
+        root.title(f"CXHelper · {self.edition_label} · {self.account_name}")
         width = min(1180, max(950, root.winfo_screenwidth() - 80))
         height = min(790, max(650, root.winfo_screenheight() - 90))
         root.geometry(f"{width}x{height}")
@@ -115,13 +120,14 @@ class DesktopView:
         brand.grid(row=0, column=0, sticky="ew", padx=20, pady=(28, 24))
         self._label(brand, "CXHelper", bg=SIDEBAR, fg=INK, size=16,
                     weight="bold" if IS_LIGHT else "normal").pack(anchor="w")
-        self._label(brand, "学习通课程助手", bg=SIDEBAR, fg=MUTED, size=9).pack(anchor="w", pady=(4, 0))
+        self._label(brand, self.account_name, bg=SIDEBAR, fg=MUTED, size=9, anchor="w",
+                    wraplength=160, justify="left").pack(fill="x", pady=(4, 0))
 
         self.nav_buttons = {}
         self.nav_icons = {}
         self.pages = {}
         self.page_titles = {
-            "course": "课程工作台", "connect": "登录与课程", "api": "AI 与 API 设置",
+            "course": "课程工作台", "accounts": "多账号", "connect": "登录与课程", "api": "AI 与 API 设置",
             "logs": "运行日志", "settings": "应用设置",
         }
         for index, (key, label) in enumerate(self.page_titles.items(), 1):
@@ -152,6 +158,7 @@ class DesktopView:
                     padx=16, pady=6, size=9).grid(row=1, column=0, columnspan=2, sticky="ew")
         self._build_settings(self.pages["settings"])
         self._build_course(self.pages["course"])
+        self._build_accounts(self.pages["accounts"])
         self._build_connect(self.pages["connect"])
         self._build_api(self.pages["api"])
         self._build_logs(self.pages["logs"])
@@ -232,6 +239,40 @@ class DesktopView:
                              highlightbackground=SOFT if label == key else SIDEBAR)
         if key == "logs":
             self.refresh_full_log()
+        elif key == "accounts":
+            self.refresh_accounts()
+
+    def _build_accounts(self, page):
+        header = self._heading(page, "accounts", "每个账号使用独立浏览器，可分别安排课程和开始或停止学习。")
+        ttk.Button(header, text="新增账号", style="Primary.TButton", command=self.on_add_account).pack(side="right")
+        shell, card = self._card(page, 16)
+        shell.pack(fill="both", expand=True)
+        table_area = tk.Frame(card, background=CARD)
+        table_area.pack(fill="both", expand=True)
+        columns = ("name", "status", "course", "progress")
+        self.account_table = ttk.Treeview(table_area, columns=columns, show="headings", selectmode="browse")
+        for key, label, width, stretch in (
+            ("name", "账号备注", 160, True), ("status", "工作台状态", 115, False),
+            ("course", "当前课程", 220, True), ("progress", "本轮进度", 90, False),
+        ):
+            self.account_table.heading(key, text=label, anchor="w")
+            self.account_table.column(key, width=width, minwidth=width, stretch=stretch)
+        scrollbar = ttk.Scrollbar(table_area, orient="vertical", command=self.account_table.yview)
+        self.account_table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.account_table.pack(side="left", fill="both", expand=True)
+        actions = tk.Frame(card, background=CARD)
+        actions.pack(fill="x", pady=(12, 0))
+        self._label(actions, "首次使用某个账号时，请在该工作台启动浏览器并单独登录。",
+                    bg=CARD, fg=MUTED, anchor="w", size=9).pack(side="left", fill="x", expand=True)
+        self.open_account_button = ttk.Button(actions, text="打开工作台", command=self.on_open_account, state="disabled")
+        self.open_account_button.pack(side="right")
+        self.account_table.bind("<<TreeviewSelect>>",
+                                lambda _: self.open_account_button.configure(
+                                    state="normal" if self.account_table.selection() else "disabled"))
+        self.account_table.bind("<Double-1>", lambda event: self.on_open_account(event)
+                                if self.account_table.identify_row(event.y) else None)
+        self.account_table.bind("<Return>", self.on_open_account)
 
     def _build_course(self, page):
         header = self._heading(page, "course", "查找章节、同步平台进度，再安排本轮学习")
@@ -433,24 +474,27 @@ class DesktopView:
         shell.pack(fill="x")
         card.grid_columnconfigure(1, weight=1)
         self.vars = {}
-        fields = (("workdir", "数据目录"), ("edgePath", "浏览器路径"), ("cdpPort", "调试端口"),
+        fields = (("workdir", "数据目录"), ("edgePath", "浏览器路径"),
                   ("moocHost", "课程主机"), ("courseId", "课程 ID"), ("clazzid", "班级 ID"),
                   ("enc", "课程校验参数"), ("cpi", "cpi"), ("checkChapterId", "检测章节 ID"),
                   ("courseHomeUrl", "课程主页"))
         for row, (key, label) in enumerate(fields):
             self.vars[key] = tk.StringVar(value=str(self.cfg.get(key, "")))
             self._label(card, label, bg=CARD, fg=MUTED).grid(row=row, column=0, sticky="w", padx=(0, 13), pady=3)
-            ttk.Entry(card, textvariable=self.vars[key], show="•" if key in ("enc", "courseHomeUrl") else "").grid(
-                row=row, column=1, sticky="ew", pady=3)
-            if key in ("workdir", "edgePath"):
+            managed_path = key == "workdir" and self.account_id != DEFAULT_ACCOUNT
+            ttk.Entry(card, textvariable=self.vars[key], show="•" if key in ("enc", "courseHomeUrl") else "",
+                      state="readonly" if managed_path else "normal").grid(row=row, column=1, sticky="ew", pady=3)
+            if key in ("workdir", "edgePath") and not managed_path:
                 ttk.Button(card, text="浏览…", command=lambda k=key: self._pick_path(k)).grid(
                     row=row, column=2, padx=(8, 0))
         row = tk.Frame(card, background=CARD)
         row.grid(row=len(fields), column=1, sticky="w", pady=(9, 0))
         ttk.Button(row, text="保存应用设置", command=self.on_save, style="Primary.TButton").pack(side="left")
         ttk.Button(row, text="打开数据目录", command=self.on_open_workdir).pack(side="left", padx=8)
-        self.import_button = ttk.Button(row, text="导入上一版设置", command=self.on_import_legacy)
-        self.import_button.pack(side="left")
+        self.import_button = None
+        if self.account_id == DEFAULT_ACCOUNT:
+            self.import_button = ttk.Button(row, text="导入上一版设置", command=self.on_import_legacy)
+            self.import_button.pack(side="left")
 
     def _build_logs(self, page):
         header = self._heading(page, "logs", "查看本机处理记录，复制当前筛选结果或打开完整日志。")

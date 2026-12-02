@@ -27,22 +27,23 @@ import tempfile
 import threading
 import time
 import traceback
-import urllib.request
 from uuid import uuid4
 from urllib.parse import urlencode
 
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 from pathlib import Path
 
+import accounts
 import llm
+from browser_session import read_browser_session
 from chapter_catalog import (chapter_kind, chapter_number, completed_ids, course_file, course_key,
                              course_key_from_url, course_url_parts, load_catalog)
 from desktop_ui import DesktopView
 from edition import EDITION, EDITION_LABEL, CDP_PORT
 from workspace_data import COURSE_FIELDS, copy_previous_course, course_records, read_object, remember_course, write_object
 
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.1.0"
 
 
 def _load_version():
@@ -69,6 +70,7 @@ LEGACY_DIR = (os.path.expanduser("~/Library/Application Support/CXHelper") if IS
 PREVIOUS_DIR = LEGACY_DIR + (" 2" if IS_MAC else "-2")
 CONFIG_DIR = PREVIOUS_DIR + (f" {EDITION}" if IS_MAC else f"-{EDITION.lower()}")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+ACTIVE_ACCOUNT = accounts.DEFAULT_ACCOUNT
 
 
 def default_mac_browser():
@@ -176,6 +178,8 @@ def load_config():
         pass
     if IS_MAC and (not cfg["edgePath"] or str(cfg["edgePath"]).lower().endswith(".exe")):
         cfg["edgePath"] = default_mac_browser()
+    if ACTIVE_ACCOUNT != accounts.DEFAULT_ACCOUNT:
+        cfg["workdir"] = DEFAULTS["workdir"]
     return cfg
 
 
@@ -195,11 +199,12 @@ def save_config(cfg, *, previous_key=None):
             os.fsync(f.fileno())
         if IS_MAC and previous_key is not None:
             import mac_keychain
-            mac_keychain.write_key(cfg["llmKey"])
+            service = mac_keychain.workspace_service(ACTIVE_ACCOUNT)
+            mac_keychain.write_key(cfg["llmKey"], service=service)
             try:
                 os.replace(tmp, CONFIG_PATH)
             except OSError:
-                mac_keychain.write_key(previous_key)
+                mac_keychain.write_key(previous_key, service=service)
                 raise
         else:
             os.replace(tmp, CONFIG_PATH)
@@ -212,7 +217,7 @@ def config_course_key(cfg):
     return course_key(cfg.get("moocHost"), cfg.get("courseId"), cfg.get("clazzid"))
 
 
-def script_env(cfg, include_llm=False):
+def script_env(cfg, include_llm=False, *, browser=None):
     env = dict(os.environ)
     env.update({
         "DSH_CX_WORKDIR": cfg["workdir"],
@@ -231,6 +236,11 @@ def script_env(cfg, include_llm=False):
         ) if config_course_key(cfg) else "",
         "PYTHONIOENCODING": "utf-8",
     })
+    env.pop("DSH_CX_CDP_BROWSER", None)
+    if browser:
+        port, instance = browser
+        env["DSH_CX_CDP_PORT"] = str(port)
+        env["DSH_CX_CDP_BROWSER"] = instance
     if include_llm:
         env["DSH_CX_REVIEW_ON_ANSWER_ERROR"] = "1" if cfg.get("reviewOnAnswerError") is True else "0"
     else:
@@ -255,46 +265,39 @@ def self_base_cmd():
     return [sys.executable, os.path.abspath(__file__)]
 
 
-def cdp_up(port, timeout=2.5):
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=timeout) as response:
-            version = json.load(response)
-            return isinstance(version, dict) and bool(version.get("webSocketDebuggerUrl"))
-    except Exception:
-        return False
+def browser_profile(cfg):
+    name = Path(cfg["edgePath"] or DEFAULTS["edgePath"]).name.lower()
+    subdirectory = "edge-profile" if "edge" in name else "chrome-profile" if "chrome" in name else "chromium-profile"
+    work = Path(cfg["workdir"]).resolve()
+    profile = work / subdirectory
+    if profile.resolve() != profile:
+        raise OSError("浏览器数据目录指向了其他位置，请检查该账号的数据目录")
+    return profile
 
 
 def launch_browser(cfg):
-    """使用独立浏览器配置和本机调试端口启动学习通。"""
-    port = cfg["cdpPort"]
-    if cdp_up(port, timeout=0.6):
-        return True, "专用浏览器已就绪。请在浏览器中打开课程。"
+    """启动此账号的浏览器，复用同一个独立配置目录。"""
     try:
+        profile = browser_profile(cfg)
+        if read_browser_session(profile):
+            return True, "此账号的浏览器已就绪，可切换到该窗口继续。"
         executable = cfg["edgePath"]
-        profile_name = "edge-profile"
-        launch_options = {}
         if IS_MAC:
             executable = mac_browser_executable(executable or default_mac_browser())
-            launch_options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                              "stderr": subprocess.DEVNULL}
-        name = os.path.basename(executable).lower()
-        if "edge" not in name:
-            profile_name = "chrome-profile" if "chrome" in name else "chromium-profile"
-        profile = os.path.join(cfg["workdir"], profile_name)
-        os.makedirs(profile, exist_ok=True)
+        profile.mkdir(parents=True, exist_ok=True)
         subprocess.Popen([
-            executable, f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
+            executable, f"--user-data-dir={profile}", "--remote-debugging-port=0",
             "--remote-debugging-address=127.0.0.1", "--no-first-run",
-            "--no-default-browser-check", cfg.get("loginUrl") or DEFAULTS["loginUrl"],
-        ], close_fds=True, **launch_options)
-    except Exception as e:
+            "--no-default-browser-check", "--new-window", cfg.get("loginUrl") or DEFAULTS["loginUrl"],
+        ], close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError) as e:
         return False, f"启动失败：{e}\n请检查浏览器路径。"
-    for _ in range(40):
-        time.sleep(0.8)
-        if cdp_up(port, 1.0):
-            return True, f"浏览器已就绪（调试端口 {port}）。如果窗口停在登录页，请用手机学习通扫码。"
-    return False, f"浏览器已启动，但调试端口没通。请检查 {port} 是否被占用。"
+    deadline = time.monotonic() + 18
+    while time.monotonic() < deadline:
+        if read_browser_session(profile):
+            return True, "此账号的浏览器已就绪。如果停在登录页，请用对应的学习通账号扫码。"
+        time.sleep(0.35)
+    return False, "暂时连不上此账号的浏览器。如果旧版专用浏览器仍开着，请关闭该窗口后重试。"
 
 
 def mac_browser_executable(path):
@@ -407,7 +410,8 @@ def open_saved_course(cdp, url):
 
 def child_mode():
     args = sys.argv[1:]
-    if not args or args[0] not in ("--run-watch", "--check-login", "--read-course", "--init-course", "--open-course", "--sync-progress"):
+    if not args or args[0] not in ("--run-watch", "--check-login", "--read-course", "--init-course",
+                                   "--open-course", "--sync-progress", "--focus-browser"):
         return False
     # Windows 独立打包程序可能忽略 PYTHONIOENCODING。界面统一按 UTF-8 读取管道。
     for stream in (sys.stdout, sys.stderr):
@@ -426,8 +430,19 @@ def child_mode():
             import watch_core
             run_path = os.environ.get("CXHELPER_RUN_STATUS")
             report = partial(write_object, run_path) if run_path else None
-            watch_core.run(phase=options.phase, max_hours=options.hours, start_text=options.start_text,
-                           chapter_ids=options.chapter_ids, progress_fn=report)
+            arguments = dict(phase=options.phase, max_hours=options.hours, start_text=options.start_text,
+                             chapter_ids=options.chapter_ids, progress_fn=report)
+            lock_path = os.environ.get("CXHELPER_STUDY_LOCK")
+            if lock_path:
+                lock = accounts.try_lock(lock_path)
+                if lock is None:
+                    if report:
+                        report({"stage": "blocked", "message": "此账号已有学习进程"})
+                    return True
+                with lock:
+                    watch_core.run(**arguments)
+            else:
+                watch_core.run(**arguments)
             return True
         if mode == "--check-login":
             import check_login_state
@@ -448,6 +463,13 @@ def child_mode():
         if mode == "--open-course":
             import cdp
             print("OPENED" if open_saved_course(cdp, os.environ.get("DSH_CX_CHECK_URL", "")) else "NO_PAGE")
+            return True
+        if mode == "--focus-browser":
+            import cdp
+            target = cdp.find_page()
+            if target:
+                cdp.Page(target=target).send("Page.bringToFront", timeout=5)
+                print("OPENED")
             return True
         if mode in ("--init-course", "--sync-progress"):
             import init_course
@@ -475,14 +497,21 @@ class App(DesktopView):
                    + ("API Key 由 macOS 钥匙串保存。" if IS_MAC else
                       "API Key 在 Windows 上由系统加密保存。"))
 
-    def __init__(self, root):
+    def __init__(self, root, *, account_id=accounts.DEFAULT_ACCOUNT, accounts_root=None):
         self.root = root
+        self.account_id = account_id
+        self.accounts_root = Path(accounts_root or CONFIG_DIR).resolve()
+        self.account_name = accounts.list_accounts(self.accounts_root).get(account_id, accounts.DEFAULT_NAME)
+        self.account_dir = accounts.account_dir(self.accounts_root, account_id)
+        self.track_workspace = accounts_root is not None
+        self.workspace_summary = None
+        self.last_activation = read_object(self.account_dir / "activate.json").get("request")
         self.cfg = load_config()
         keychain_warning = ""
         if IS_MAC:
             import mac_keychain
             try:
-                self.cfg["llmKey"] = mac_keychain.read_key()
+                self.cfg["llmKey"] = mac_keychain.read_key(service=mac_keychain.workspace_service(account_id))
             except OSError as exc:
                 keychain_warning = str(exc)
         self.proc = None
@@ -740,6 +769,8 @@ class App(DesktopView):
         self.render_chapters()
 
     def on_import_legacy(self):
+        if self.account_id != accounts.DEFAULT_ACCOUNT:
+            return
         if self.proc is not None or self.connect_busy:
             self.status.set("请等待本轮任务结束后导入")
             return
@@ -798,15 +829,20 @@ class App(DesktopView):
         for k, v in self.vars.items():
             cfg[k] = v.get().strip()
         cfg["workdir"] = os.path.abspath(os.path.expanduser(cfg["workdir"] or DEFAULTS["workdir"]))
-        try:
-            cfg["cdpPort"] = int(cfg["cdpPort"] or DEFAULTS["cdpPort"])
-        except Exception:
-            cfg["cdpPort"] = DEFAULTS["cdpPort"]
         return cfg
 
     def _commit_config(self, cfg, *, previous_key=None):
-        if not 1024 <= cfg["cdpPort"] <= 65535:
-            messagebox.showerror("调试端口无效", "请输入 1024 至 65535 之间的端口。", parent=self.root)
+        work = Path(cfg["workdir"]).resolve()
+        if self.account_id == accounts.DEFAULT_ACCOUNT:
+            named_accounts = self.accounts_root / "accounts"
+            if work.is_relative_to(named_accounts) or named_accounts.is_relative_to(work):
+                messagebox.showerror("请选择独立数据目录", "请使用与其他账号独立的数据目录。", parent=self.root)
+                return False
+        elif work != self.account_dir / "work":
+            messagebox.showerror("请检查账号数据目录", "此账号必须使用工作台分配的数据位置。", parent=self.root)
+            return False
+        if self.run_cfg is not None and work != Path(self.run_cfg["workdir"]).resolve():
+            messagebox.showerror("学习进行中", "请等本轮结束后再更改数据目录。", parent=self.root)
             return False
         protected = set()
         for location in (LEGACY_DIR, PREVIOUS_DIR):
@@ -814,7 +850,7 @@ class App(DesktopView):
             protected.update((Path(location).resolve(), Path(location, "work").resolve()))
             if isinstance(legacy.get("workdir"), str) and legacy["workdir"]:
                 protected.add(Path(legacy["workdir"]).expanduser().resolve())
-        if Path(cfg["workdir"]).resolve() in protected:
+        if work in protected:
             messagebox.showerror("请选择新版数据目录", "这个位置仍由上一版使用。请为新版选择另一目录。", parent=self.root)
             return False
         try:
@@ -901,7 +937,10 @@ class App(DesktopView):
 
     def _update_controls(self):
         blocked = self.connect_busy or self.proc is not None
-        for control in (self.btn_browser, self.btn_read, self.btn_init, self.btn_login, self.import_button):
+        controls = [self.btn_browser, self.btn_read, self.btn_init, self.btn_login]
+        if self.import_button is not None:
+            controls.append(self.import_button)
+        for control in controls:
             control.configure(state="disabled" if blocked else "normal")
         self.course_picker.configure(state="disabled" if blocked else "readonly")
         self.btn_stop.configure(state="normal" if self.proc is not None and not self.stop_pending else "disabled")
@@ -932,6 +971,11 @@ class App(DesktopView):
 
     def on_browser(self):
         def start(cfg):
+            browser = read_browser_session(browser_profile(cfg))
+            if browser:
+                _, output, _ = self._school_command("--focus-browser", cfg, 15, browser=browser)
+                if "OPENED" in output.splitlines():
+                    return [("status", "已切换到此账号的浏览器")]
             ok, detail = launch_browser(cfg)
             return [("t2", detail), ("status", "浏览器已就绪" if ok else "浏览器启动失败")]
         self._connection("正在启动专用浏览器…", start)
@@ -944,8 +988,11 @@ class App(DesktopView):
             return [("status", "无法打开课程，请在「登录与课程」启动专用浏览器并检查登录")]
         self._connection("正在打开当前课程…", browse)
 
-    def _school_command(self, mode, cfg, timeout):
-        process = subprocess.run(self_base_cmd() + [mode], env=script_env(cfg),
+    def _school_command(self, mode, cfg, timeout, *, browser=None):
+        browser = browser or read_browser_session(browser_profile(cfg))
+        if not browser:
+            raise OSError("此账号的浏览器尚未连接")
+        process = subprocess.run(self_base_cmd() + [mode], env=script_env(cfg, browser=browser),
                                  capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         return process.returncode, (process.stdout or ""), (process.stderr or "")
 
@@ -1066,18 +1113,25 @@ class App(DesktopView):
             self.status.set("运行时长应在 1 至 48 小时之间")
             self.hours.focus_set()
             return
-        if not cdp_up(cfg["cdpPort"], timeout=0.6):
+        if not self._commit_config(cfg):
+            return
+        try:
+            browser = read_browser_session(browser_profile(cfg))
+        except OSError as exc:
+            self.status.set(str(exc))
+            return
+        if not browser:
             self.show_page("connect")
             self.status.set("专用浏览器尚未就绪，请先启动并打开目标课程")
-            return
-        if not self._commit_config(cfg):
             return
         token = uuid4().hex
         run_path = Path(wd) / "runs" / (token + ".json")
         control_path = run_path.with_suffix(".playback.json")
-        env = script_env(cfg, include_llm=True)
+        env = script_env(cfg, include_llm=True, browser=browser)
         env["CXHELPER_RUN_STATUS"] = str(run_path)
         env["CXHELPER_PLAYBACK_CONTROL"] = str(control_path)
+        env["CXHELPER_STUDY_LOCK"] = str(self.account_dir / "study.lock")
+        env["CXHELPER_STOP_FILE"] = str(run_path.with_suffix(".stop"))
         try:
             write_object(run_path, {"stage": "starting", "total": len(ids), "message": "正在连接课程"})
             write_object(control_path, {"preferDoubleSpeed": self.prefer_double_speed.get()})
@@ -1103,8 +1157,15 @@ class App(DesktopView):
         self.stop_pending = True
         self.run_state.set("正在停止")
         self._update_controls()
+        stop_file = self.run_token.with_suffix(".stop")
 
         def stop():
+            try:
+                stop_file.touch()
+                proc.wait(timeout=5)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             try:
                 if IS_MAC:
                     stop_mac_watch(proc)
@@ -1161,6 +1222,7 @@ class App(DesktopView):
                 self.stop_pending = False
                 try:
                     self.run_token.with_suffix(".playback.json").unlink(missing_ok=True)
+                    self.run_token.with_suffix(".stop").unlink(missing_ok=True)
                 except OSError:
                     pass
                 self._update_controls()
@@ -1169,6 +1231,7 @@ class App(DesktopView):
                     return
         if self.current_page == "logs":
             self.refresh_full_log()
+        self._publish_workspace()
         self.root.after(1000, self._tick_status)
 
     def _tick_msgq(self):
@@ -1218,6 +1281,100 @@ class App(DesktopView):
             self._set_out(self.full_log, text, append=False)
             self._last_log_text = text
 
+    def refresh_accounts(self):
+        names = accounts.list_accounts(self.accounts_root)
+        table = self.account_table
+        for account_id in set(table.get_children()) - names.keys():
+            table.delete(account_id)
+        for index, (account_id, name) in enumerate(names.items()):
+            folder = accounts.account_dir(self.accounts_root, account_id)
+            summary = read_object(folder / "workspace-status.json")
+            if account_id == self.account_id:
+                opened = True
+                summary = self._account_summary()
+            elif (folder / "workspace.lock").is_file():
+                try:
+                    lock = accounts.try_lock(folder / "workspace.lock")
+                    opened = lock is None
+                    if lock is not None:
+                        lock.close()
+                except OSError:
+                    opened = False
+            else:
+                opened = False
+            status = str(summary.get("status") or "已打开") if opened else "未打开"
+            name = name + ("（当前）" if account_id == self.account_id else "")
+            progress = summary.get("progress") if opened else ""
+            values = (name, status, summary.get("course") or "—", progress or "—")
+            if table.exists(account_id):
+                table.item(account_id, values=values)
+                table.move(account_id, "", index)
+            else:
+                table.insert("", index, iid=account_id, values=values)
+        self.open_account_button.configure(state="normal" if table.selection() else "disabled")
+
+    def _account_summary(self):
+        info = read_object(self.run_token) if self.proc is not None else {}
+        total = info.get("total", 0)
+        return {
+            "status": "已打开" if self.run_state.get() == "就绪" else self.run_state.get(),
+            "course": self.cfg.get("courseName") or self.cfg.get("courseId") or "",
+            "progress": f"{info.get('attempted', 0)}/{total} 节" if total else "",
+        }
+
+    def _publish_workspace(self):
+        if self.track_workspace:
+            summary = self._account_summary()
+            try:
+                if summary != self.workspace_summary:
+                    write_object(self.account_dir / "workspace-status.json", summary)
+                    self.workspace_summary = summary
+            except OSError:
+                pass
+            request = read_object(self.account_dir / "activate.json").get("request")
+            if request and request != self.last_activation:
+                self.last_activation = request
+                self.root.deiconify()
+                self.root.lift()
+                self.root.focus_force()
+        if self.current_page == "accounts":
+            self.refresh_accounts()
+
+    def on_add_account(self):
+        name = simpledialog.askstring("新增账号", "输入便于区分的备注，例如「我的主账号」。", parent=self.root)
+        if name is None:
+            return
+        try:
+            account_id = accounts.create_account(self.accounts_root, name)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("无法新增账号", str(exc), parent=self.root)
+            return
+        self.refresh_accounts()
+        self.account_table.selection_set(account_id)
+        self.account_table.focus(account_id)
+        self.account_table.see(account_id)
+        self.on_open_account()
+
+    def on_open_account(self, _event=None):
+        selection = self.account_table.selection()
+        if not selection:
+            return
+        account_id = selection[0]
+        if account_id == self.account_id:
+            self.show_page("course")
+            return
+        try:
+            env = dict(os.environ)
+            if FROZEN:
+                env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+            subprocess.Popen(self_base_cmd() + ["--account", account_id], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=IS_MAC,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.status.set("正在打开账号工作台…")
+        except OSError as exc:
+            messagebox.showerror("无法打开账号工作台", str(exc), parent=self.root)
+
     def copy_visible_log(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.full_log.get("1.0", "end-1c"))
@@ -1227,10 +1384,33 @@ class App(DesktopView):
 def main():
     if child_mode():
         return
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    global ACTIVE_ACCOUNT, CONFIG_DIR, CONFIG_PATH
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--account", default=accounts.DEFAULT_ACCOUNT)
+    options, _ = parser.parse_known_args()
+    accounts_root = Path(CONFIG_DIR).resolve()
+    account_id = options.account
+    try:
+        if account_id not in accounts.list_accounts(accounts_root):
+            raise ValueError("找不到此账号工作台")
+        folder = accounts.account_dir(accounts_root, account_id)
+        lease = accounts.try_lock(folder / "workspace.lock")
+        if lease is None:
+            write_object(folder / "activate.json", {"request": uuid4().hex})
+            return
+    except (OSError, ValueError) as exc:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("无法打开账号工作台", str(exc), parent=root)
+        root.destroy()
+        return
+    with lease:
+        ACTIVE_ACCOUNT = account_id
+        CONFIG_DIR, CONFIG_PATH = str(folder), str(folder / "config.json")
+        DEFAULTS["workdir"] = str(folder / "work")
+        root = tk.Tk()
+        App(root, account_id=account_id, accounts_root=accounts_root)
+        root.mainloop()
 
 
 if __name__ == "__main__":

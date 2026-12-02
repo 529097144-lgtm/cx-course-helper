@@ -43,10 +43,23 @@ REVIEW_ON_ANSWER_ERROR = os.environ.get("DSH_CX_REVIEW_ON_ANSWER_ERROR") == "1"
 
 LOG_FN = None
 STOP = {"flag": False}
+STOP_FILE = os.environ.get("CXHELPER_STOP_FILE")
 
 
 def should_stop():
-    return bool(STOP.get("flag"))
+    return bool(STOP.get("flag") or (STOP_FILE and os.path.isfile(STOP_FILE)))
+
+
+def wait_between_chapters(seconds):
+    if not STOP_FILE:
+        time.sleep(seconds)
+        return
+    until = time.monotonic() + seconds
+    while not should_stop():
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.3, remaining))
 
 
 def log(msg):
@@ -416,7 +429,8 @@ def handle_chapter(page, chid, title, tag=""):
       failed  明确失败
       unknown 结果无法确认（不写进度，下次再试）
     """
-    page.send("Page.bringToFront")
+    if not cdp.INSTANCE:
+        page.send("Page.bringToFront")
     time.sleep(2)
     page.navigate(chapter_url(chid), wait=5.5)
     # 章节未开放：快速跳过（记到 locked 列表，稍后重试）
@@ -479,6 +493,8 @@ def handle_chapter(page, chid, title, tag=""):
     results = []
     problems = []
     for tb in tabs:
+        if should_stop():
+            return "stopped", ""
         name = tb["text"]
         if not switch_tab(page, tb["i"]):
             results.append((name, "tab switch failed"))
@@ -501,6 +517,8 @@ def handle_chapter(page, chid, title, tag=""):
                 durs = watch_videos(page, tag=f"{tag}/{name}")
             except llm.LLMError as exc:
                 return ("manual" if REVIEW_ON_ANSWER_ERROR else "answer_failed"), str(exc)
+            if should_stop():
+                return "stopped", ""
             total_dur += sum(durs)
             results.append((name, f"video x{len(durs)} {int(sum(durs))}s"))
             if len(durs) != videos:
@@ -516,6 +534,8 @@ def handle_chapter(page, chid, title, tag=""):
     quiz_ok, quiz_score, quiz_note = None, None, ""
     quiz_status = "none"
     for tb in tabs:
+        if should_stop():
+            return "stopped", ""
         if "测验" not in tb["text"]:
             continue
         if not switch_tab(page, tb["i"]):
@@ -747,6 +767,8 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
             with open(os.path.join(WORK, "crash.log"), "a", encoding="utf-8") as file:
                 file.write(f"{tag} {traceback.format_exc()}\n")
             status, detail = "failed", "处理章节时出现错误"
+        if should_stop():
+            return "stopped"
         attempted.add(cid)
         return record(chapter, status, detail, tag)
 
@@ -758,7 +780,7 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         if process(chapter, tag) == "manual":
             return
         if index + 1 < len(todo) and is_active():
-            time.sleep(max(0, min(30, deadline - time.monotonic())))
+            wait_between_chapters(max(0, min(30, deadline - time.monotonic())))
 
     while is_active():
         pending = [c for c in todo if c["chapterId"] not in finished]
@@ -772,7 +794,7 @@ def run(phase="required", max_hours=20, start_index=0, log_fn=None, start_text="
         else:
             next_time = min(retry_at[c["chapterId"]] for c in pending)
             report("waiting", message=f"{len(pending)} 节等待重试")
-            time.sleep(max(0, min(5, next_time - now, deadline - now)))
+            wait_between_chapters(max(0, min(5, next_time - now, deadline - now)))
 
     if should_stop():
         report("stopped", message="已收到停止指令")

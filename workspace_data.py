@@ -1,8 +1,10 @@
 """本机课程列表、运行状态和上一版数据导入。"""
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 from chapter_catalog import course_file, course_key
 
@@ -27,7 +29,15 @@ def write_object(path, value):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
             tmp = Path(file.name)
             json.dump(value, file, ensure_ascii=False, indent=2)
-        tmp.replace(path)
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or exc.winerror not in (5, 32) or attempt == 4:
+                    raise
+                # 另一个窗口正在读取目标文件时，Windows 可能暂时拒绝替换。
+                time.sleep(0.025 * (attempt + 1))
     finally:
         if tmp:
             tmp.unlink(missing_ok=True)

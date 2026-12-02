@@ -3,10 +3,12 @@
 import json
 import os
 import time
-import urllib.request
 from urllib.parse import urlsplit
 
+from browser_session import debugger_json, matches_browser
+
 PORT = int(os.environ.get("DSH_CX_CDP_PORT", "9233"))
+INSTANCE = os.environ.get("DSH_CX_CDP_BROWSER")
 
 try:
     import websocket
@@ -15,9 +17,9 @@ except Exception:
 
 
 def _http_json(path):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:{PORT}{path}", timeout=8) as r:
-        return json.loads(r.read().decode("utf-8"))
+    if INSTANCE and not matches_browser(PORT, INSTANCE):
+        raise OSError("当前账号的浏览器会话已关闭或切换")
+    return debugger_json(PORT, path, timeout=8)
 
 
 def list_targets():
@@ -47,6 +49,8 @@ class Page:
         if (address.scheme != "ws" or address.hostname not in ("localhost", "127.0.0.1", "::1")
                 or address.port != PORT or address.username is not None):
             raise RuntimeError("调试连接的地址不是当前本机端口")
+        if INSTANCE and not matches_browser(PORT, INSTANCE):
+            raise OSError("当前账号的浏览器会话已关闭或切换")
         try:
             # Chromium 新版默认拒绝带 Origin 的 DevTools WebSocket（403 Forbidden）；
             # suppress_origin 让 websocket-client 根本不发 Origin，就不再需要 --remote-allow-origins

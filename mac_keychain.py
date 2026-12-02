@@ -2,6 +2,7 @@
 import ctypes as C
 from functools import lru_cache
 
+from accounts import DEFAULT_ACCOUNT
 from edition import EDITION
 
 LEGACY_SERVICE = b"com.cxhelper.desktop"
@@ -10,6 +11,10 @@ SERVICE = f"com.cxhelper.desktop.v2.{EDITION.lower()}".encode("ascii")
 ACCOUNT = b"llm-api-key"
 ITEM_NOT_FOUND = -25300
 DUPLICATE_ITEM = -25299
+
+
+def workspace_service(account_id):
+    return SERVICE if account_id == DEFAULT_ACCOUNT else SERVICE + b".account." + account_id.encode("ascii")
 
 
 @lru_cache
@@ -50,9 +55,9 @@ def read_key(*, service=SERVICE):
             security.SecKeychainItemFreeContent(None, data)
 
 
-def write_key(key):
+def write_key(key, *, service=SERVICE):
     security, foundation = _bindings()
-    args = (None, len(SERVICE), SERVICE, len(ACCOUNT), ACCOUNT)
+    args = (None, len(service), service, len(ACCOUNT), ACCOUNT)
     encoded = key.encode("utf-8")
     if encoded:
         status = security.SecKeychainAddGenericPassword(*args, len(encoded), encoded, None)
